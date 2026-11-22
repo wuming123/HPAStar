@@ -1,13 +1,14 @@
-﻿using System;
-using System.Collections.Generic;
+//HpaStar2Level.cs
+using System.Buffers;
 using System.Diagnostics;
+using System.Numerics;
 using System.Runtime.CompilerServices;
-using System.Threading;
-using System.Threading.Tasks;
+using System.Runtime.InteropServices;
 
 namespace HPAStar;
 
-public sealed class HpaStar2Level {
+public sealed partial class HpaStar2Level
+{
     public const int Cs1 = 32;
     public const int Cs2 = 128;
 
@@ -18,112 +19,343 @@ public sealed class HpaStar2Level {
 
     internal L1ClusterTable[] L1Tables = null!;
     internal L2SuperClusterTable[] L2Tables = null!;
-
-    // 打包坐标：x<<16 | y（W/H≤2048，位宽安全）。原 FlatGx2/FlatGy2 两张 int 表合并为一次加载，
-    // 降低抽象 A* Relax 内层的 cache miss
     internal int[] FlatPos2 = Array.Empty<int>();
-
-    // 角落入口最多有两个跨界配对（两条边各一个）。原 BoundaryPartnerA/B 两张 int 表打包为一张 long 表：
-    // 低 32 位=A 配对，高 32 位=B 配对，各以 -1 为"无"哨兵（初始值 -1L 两半均为 -1）
     internal long[] BoundaryPartner = Array.Empty<long>();
 
-    /// <summary>入口间距：0=长开口段只在两端放入口（原版行为）；&gt;0=长开口段每隔entranceSpacing格补一个内部入口（降低开阔地形绕路，代价是流场内存与构建时间同比增加）</summary>
     private readonly int _entranceSpacing;
+    private readonly byte[]?[] _originalCosts;
+    private readonly bool[] _originalRecorded;
+    private readonly List<int> _editedClusters = new();
 
-    // 增量更新脏标记：SetCell/SetRegion 只写 Walk 与脏位，ApplyUpdates 统一冲刷重建
+    // Lazily retain one small original-cost snapshot per edited L1 cluster. This coalesces
+    // final values without a per-cell hash entry or a map-sized allocation on a small edit.
+    private void RecordOriginalCosts(int x, int y)
+    {
+        int cid = Cid1Of(x, y);
+        if (_originalRecorded[cid]) return;
+        var (x0, y0, x1, y1) = ClusterBounds1(cid);
+        int width = x1 - x0, area = width * (y1 - y0);
+        byte[] original = _originalCosts[cid] ??= new byte[area];
+        for (int row = y0; row < y1; row++)
+            Walk.AsSpan(row * W + x0, width).CopyTo(original.AsSpan((row - y0) * width, width));
+        _originalRecorded[cid] = true;
+        _editedClusters.Add(cid);
+    }
+    private readonly int[] _costCounts = new int[32];
+    private bool _costCountsValid;
+    internal bool HasUnitCostCells => _costCounts[1] != 0;
+    internal int MinimumCost { get; private set; } = 1;
+    internal int MaximumCost { get; private set; } = 1;
+    internal bool IsLowerBoundUseful { get; private set; }
+    internal long NavigationRevision { get; private set; }
+    private readonly object _lowerBoundLock = new();
+    private L2LowerBoundGraph? _lowerBoundGraph;
+    internal static int LowerBoundGroupShift = 2;
+    internal L2LowerBoundGraph GetLowerBoundGraph()
+    {
+        lock (_lowerBoundLock)
+        {
+            if (_lowerBoundGraph == null || _lowerBoundGraph.GroupShift != LowerBoundGroupShift)
+                _lowerBoundGraph = new L2LowerBoundGraph(Nc2, LowerBoundGroupShift);
+            _lowerBoundGraph.Ensure(this);
+            return _lowerBoundGraph;
+        }
+    }
+
+    private void RefreshCostRange()
+    {
+        MinimumCost = 1;
+        MaximumCost = 1;
+        for (int cost = 1; cost <= 31; cost++)
+            if (_costCounts[cost] > 0) { MinimumCost = cost; break; }
+        for (int cost = 31; cost > 0; cost--)
+            if (_costCounts[cost] > 0) { MaximumCost = cost; break; }
+        long sum = 0, walkable = 0;
+        for (int cost = 1; cost <= 31; cost++)
+        {
+            walkable += _costCounts[cost];
+            sum += (long)cost * _costCounts[cost];
+        }
+        // This is only a workload gate, never a multiplier in the admissible heuristic.
+        // A few expensive outliers in an otherwise uniform map do not justify a coarse search.
+        IsLowerBoundUseful = MaximumCost > MinimumCost && sum >= 2L * MinimumCost * walkable;
+    }
+    internal readonly long[] L1DistanceRevision;
+    private readonly int[] _l1ChangedCellCount;
+    // 0: clean, 1: interior edits only, 2: entrance boundary dependency changed.
     private readonly byte[] _dirtyL1;
     private readonly byte[] _dirtyL2;
     private readonly List<int> _dirtyL1List = new();
+    private L1ClusterTable[] _updateL1Tables = Array.Empty<L1ClusterTable>();
     private readonly List<int> _dirtyL2List = new();
+
+    // 记录 Walk[cell] != 1 的位图（0=可通行且权重为1，1=障碍物或权重>1）
     private readonly ulong[] _blockedRows, _blockedCols;
     private readonly int _rowWords, _colWords;
 
-    /// <summary>每次 ApplyUpdates 实际冲刷了脏数据时 +1，供外部做缓存失效判断</summary>
-    public int MapVersion { get; private set; }
+    // 复用并查集与旧 L1 引用快照，消除增量更新时的 GC 分配与全量拷贝
+    private readonly int[] _ufParent;
+    private readonly int[] _ufRootComp;
+    private readonly L1ClusterTable[] _oldL1Scratch;
 
-    /// <summary>
-    /// Build/ApplyUpdates 期间因 L2 入口掩码超过 2 bit（仅超簇宽度≤2 的退化地图尺寸，如边长 mod 128 == 1）
-    /// 而丢弃的跨界边累计数。正常地图恒为 0；非 0 时抽象搜索丢边会退化为 Uncertain 由扁平引擎兜住，
-    /// 结果仍正确，仅性能受损——非 0 即应检查地图尺寸。
-    /// </summary>
+    // L1 表大数组（Dist/NibbleFlowField）按容量复用：构建先写入 scratch 表，
+    // 比较后再与旧表交换对象，旧表（或未变更的 scratch）回池——消除每次更新的百 KB 级分配。
+    private readonly Stack<L1ClusterTable> _l1TablePool = new();
+    private readonly Stack<L1FlowCtx> _flowCtxPool = new();
+    private readonly List<L1ClusterTable> _retiredL1 = new();
+    private readonly Stack<L2BuildGraph> _l2GraphPool = new();
+    private readonly Stack<L2RowBuffers> _l2RowBufferPool = new();
+    private readonly List<L1FlowCtx> _flowWaveScratch = new();
+    private readonly List<L1FlowCtx> _flowParScratch = new();
+    private readonly List<L1FlowCtx> _flowSerScratch = new();
+    private int[] _flowItemCtx = Array.Empty<int>(), _flowItemE = Array.Empty<int>();
+    private readonly object _l2PoolLock = new();
+    private const int ScratchPoolCap = 32;
+
+    // ApplyUpdates 顶层临时数组池化（仅在该串行阶段使用；L2 行内并行不触碰这些字段）
+    private bool[] _updateFastDirty = Array.Empty<bool>();
+    private bool[] _updateInPlace = Array.Empty<bool>();
+    private bool[] _updateInPlaceTopo = Array.Empty<bool>();
+    private bool[] _updateInPlaceCompDirty = Array.Empty<bool>();
+    private bool[] _updateInPlaceGraphChanged = Array.Empty<bool>();
+    private L2SuperClusterTable?[] _updateNewScs = Array.Empty<L2SuperClusterTable?>();
+    private bool[] _updateSliceDone = Array.Empty<bool>();
+
+    // 注意：图/行缓冲的池会被"超簇级 Parallel.For"并发访问，必须加锁（租还频率低，锁开销可忽略）
+    private L2BuildGraph RentL2Graph()
+    {
+        lock (_l2PoolLock)
+        {
+            return _l2GraphPool.Count > 0 ? _l2GraphPool.Pop() : new L2BuildGraph();
+        }
+    }
+
+    private void ReturnL2Graph(L2BuildGraph g)
+    {
+        // Scratch graphs must not keep retired L1 tables alive after publication.
+        Array.Clear(g.Tables);
+        g.Previous = null;
+        lock (_l2PoolLock)
+        {
+            if (_l2GraphPool.Count < ScratchPoolCap) _l2GraphPool.Push(g);
+        }
+    }
+
+    private L2RowBuffers RentL2RowBuffers(int totalL1)
+    {
+        L2RowBuffers b;
+        lock (_l2PoolLock)
+        {
+            b = _l2RowBufferPool.Count > 0 ? _l2RowBufferPool.Pop() : new L2RowBuffers();
+        }
+        b.Ensure(totalL1);
+        return b;
+    }
+
+    private void ReturnL2RowBuffers(L2RowBuffers b)
+    {
+        lock (_l2PoolLock)
+        {
+            if (_l2RowBufferPool.Count < ScratchPoolCap) _l2RowBufferPool.Push(b);
+        }
+    }
+
+    private L1ClusterTable RentL1Table() =>
+        _l1TablePool.Count > 0 ? _l1TablePool.Pop() : new L1ClusterTable();
+
+    // 被替换下来的旧表在本轮 ApplyUpdates 结束前仍被 _oldL1Scratch 引用（L2 变化检测需要其旧内容），
+    // 因此只能延迟回池，不能立即复用。
+    private void ReturnL1Table(L1ClusterTable t)
+    {
+        if (_l1TablePool.Count < ScratchPoolCap) _l1TablePool.Push(t);
+    }
+
+    /// <summary>Enable the auxiliary L2 heuristic and its local update maintenance.
+    /// Disable for edit-dominated workloads; minimum-cost scaling remains enabled.</summary>
+    public bool EnableLowerBoundHeuristic { get; set; } = true;
+
+    public int MapVersion { get; private set; }
     public int DroppedBoundaryEdges { get; private set; }
 
-    public HpaStar2Level(byte[] walk, int w, int h, int entranceSpacing = 0) {
+    public HpaStar2Level(byte[] walk, int w, int h, int entranceSpacing = 0,
+        EntranceCoverOptions? coverOptions = null)
+        : this(walk, w, h, PathStorageOptions.Default, entranceSpacing, coverOptions) { }
+
+    public HpaStar2Level(byte[] walk, int w, int h, PathStorageOptions storageOptions,
+        int entranceSpacing = 0, EntranceCoverOptions? coverOptions = null)
+    {
+        StorageOptions = storageOptions ?? throw new ArgumentNullException(nameof(storageOptions));
+        CoverOptions = coverOptions ?? new EntranceCoverOptions();
         Walk = walk;
         W = w;
         H = h;
         _entranceSpacing = entranceSpacing;
-        Ncx1 = (W + Cs1 - 1) / Cs1;
-        Ncy1 = (H + Cs1 - 1) / Cs1;
+
+        Ncx1 = (W + Cs1 - 1) >> 5;
+        Ncy1 = (H + Cs1 - 1) >> 5;
         Nc1 = Ncx1 * Ncy1;
-        Ncx2 = (W + Cs2 - 1) / Cs2;
-        Ncy2 = (H + Cs2 - 1) / Cs2;
+
+        Ncx2 = (W + Cs2 - 1) >> 7;
+        Ncy2 = (H + Cs2 - 1) >> 7;
         Nc2 = Ncx2 * Ncy2;
+
+        _originalCosts = new byte[Nc1][];
+        _originalRecorded = new bool[Nc1];
+        L1DistanceRevision = new long[Nc1];
+        _l1ChangedCellCount = new int[Nc1];
         _dirtyL1 = new byte[Nc1];
         _dirtyL2 = new byte[Nc2];
+
         _rowWords = (W + 63) >> 6;
         _colWords = (H + 63) >> 6;
         _blockedRows = new ulong[H * _rowWords];
         _blockedCols = new ulong[W * _colWords];
+
+        _ufParent = new int[Nc2 * 512];
+        _ufRootComp = new int[Nc2 * 512];
+        _oldL1Scratch = new L1ClusterTable[Nc1];
     }
 
     public QueryContext2Level CreateContext() => new(this);
 
-    public void Build() {
+    private ReaderWriterLockSlim? _pooledQueryGate;
+
+    /// <summary>Creates an optional asynchronous query pool for this built engine.</summary>
+    /// <remarks>
+    /// Dispose the pool when it is no longer needed. Use the pool's exclusive operation for map
+    /// changes during pooled use, or complete all searches before entering the engine's update phase.
+    /// </remarks>
+    public PathQueryPool CreateQueryPool(PathQueryPoolOptions? options = null)
+    {
+        if (L2Tables is null) throw new InvalidOperationException("Call Build() first.");
+        // All pools for this map share the same read/write gate.
+        var gate = LazyInitializer.EnsureInitialized(ref _pooledQueryGate);
+        return new PathQueryPool(this, options ?? new PathQueryPoolOptions(), gate);
+    }
+
+    /// <summary>Precompute the optional lower-bound graph during loading, including for a
+    /// currently uniform map that will later receive mixed terrain costs. Updates and queries
+    /// must run in separate phases, as with Build/ApplyUpdates.</summary>
+    public void PrepareLowerBoundHeuristic()
+    {
+        if (L2Tables is null) throw new InvalidOperationException("Call Build() first.");
+        GetLowerBoundGraph();
+    }
+
+    public void Build()
+    {
+        bool bp = BuildProfile;
+        long tAll = bp ? Stopwatch.GetTimestamp() : 0;
+        long t0 = bp ? tAll : 0;
+
+        foreach (int cid in _editedClusters) _originalRecorded[cid] = false;
+        _editedClusters.Clear();
+        Array.Clear(_costCounts);
+        _costCountsValid = false;
+        _lowerBoundGraph = null;
         Array.Clear(_dirtyL1);
         Array.Clear(_dirtyL2);
         _dirtyL1List.Clear();
         _dirtyL2List.Clear();
         Array.Clear(_blockedRows);
         Array.Clear(_blockedCols);
+        _l2ComplexMap = false;
+
         for (int y = 0; y < H; y++)
-        for (int x = 0; x < W; x++)
-            if (Walk[y * W + x] != 1) SetBlockedBit(x, y, true);
+        {
+            int row = y * W;
+            for (int x = 0; x < W; x++)
+            {
+                byte cost = Walk[row + x];
+                if (cost > 31) throw new ArgumentOutOfRangeException(nameof(Walk), "Cell costs must be in 0..31.");
+                _costCounts[cost]++;
+                if (cost != 1)
+                {
+                    _l2ComplexMap = true;
+                    SetBlockedBit(x, y, true);
+                }
+            }
+        }
+        _costCountsValid = true;
+        RefreshCostRange();
+        if (bp) { BpBits = Stopwatch.GetTimestamp() - t0; t0 = Stopwatch.GetTimestamp(); }
 
         var l1 = new L1ClusterTable[Nc1];
-        Parallel.For(0, Nc1, c => {
-            l1[c] = BuildL1Entrances(c);
-            BuildL1FlowField(l1[c]);
-        });
+        Parallel.For(0, Nc1,
+            () =>
+            {
+                lock (_flowCtxPool)
+                    return _flowCtxPool.Count > 0 ? _flowCtxPool.Pop() : new L1FlowCtx();
+            },
+            (c, _, ctx) =>
+            {
+                l1[c] = BuildL1Entrances(c);
+                BuildFlowDirect(l1[c], ctx);
+                return ctx;
+            },
+            ctx =>
+            {
+                lock (_flowCtxPool)
+                    if (_flowCtxPool.Count < ScratchPoolCap) _flowCtxPool.Push(ctx);
+            });
         L1Tables = l1;
+        for (int c = 0; c < Nc1; c++) L1DistanceRevision[c]++;
+        Array.Copy(l1, _oldL1Scratch, Nc1);
+        if (bp) { BpL1 = Stopwatch.GetTimestamp() - t0; t0 = Stopwatch.GetTimestamp(); }
 
         var l2 = new L2SuperClusterTable[Nc2];
-        Parallel.For(0, Nc2, c => { l2[c] = BuildL2SuperCluster(c); });
+        Parallel.For(0, Nc2, c =>
+        {
+            l2[c] = BuildL2SuperCluster(c);
+        });
+        if (bp) { BpL2 = Stopwatch.GetTimestamp() - t0; t0 = Stopwatch.GetTimestamp(); }
+
         BuildL2AbstractComponents(l2);
         L2Tables = l2;
+        if (bp) { BpComp = Stopwatch.GetTimestamp() - t0; t0 = Stopwatch.GetTimestamp(); }
 
         BuildFastLookups();
+        if (EnableLowerBoundHeuristic && IsLowerBoundUseful) GetLowerBoundGraph();
+        NavigationRevision++;
+        if (bp) { BpLookup = Stopwatch.GetTimestamp() - t0; BpTotal = Stopwatch.GetTimestamp() - tAll; }
     }
 
-    private void BuildFastLookups() {
+    // 构建分段耗时（诊断用；BuildProfile=false 时只有几个分支判断）
+    internal static bool BuildProfile;
+    internal static long BpBits, BpL1, BpL2, BpComp, BpLookup, BpTotal;
+    internal static bool UseL2Simd = Environment.GetEnvironmentVariable("HPA_L2SIMD") != "0";
+    // 全空地图的 L2 行 Dijkstra 改善很少，SIMD 的固定开销反而略亏；只在有障碍/权重的图上启用。
+    private bool _l2ComplexMap;
+
+    private void BuildFastLookups()
+    {
         int totalNodes = Nc2 * 512;
         FlatPos2 = new int[totalNodes];
         BoundaryPartner = new long[totalNodes];
         Array.Fill(BoundaryPartner, -1L);
-
         DroppedBoundaryEdges = 0;
-        for (int c = 0; c < Nc2; c++) BuildFastLookupsFor(c);
+
+        for (int c = 0; c < Nc2; c++)
+            BuildFastLookupsFor(c);
     }
 
-    // 单个超簇的切片重建：先清空本簇节点的配对（旧入口可能已消失或索引已变），再按当前 L2Tables 重算。
-    // 配对是双向的——本簇入口变化会让邻居节点持有指向本簇旧索引的悬空配对，因此增量更新时
-    // 脏超簇的 4 个邻居也必须各调一次本方法（由 ApplyUpdates 负责）。
-    private void BuildFastLookupsFor(int c) {
+    private void BuildFastLookupsFor(int c)
+    {
         var sc = L2Tables[c];
         int nodeBase = c << 9;
-        for (int i = 0; i < 512; i++) {
+        for (int i = 0; i < 512; i++)
+        {
             BoundaryPartner[nodeBase | i] = -1L;
-            // Flat 坐标一并清零：K 缩小时抹掉旧入口残留，保持增量结果与全量 Build 逐字节一致
             FlatPos2[nodeBase | i] = 0;
         }
 
-        for (int i = 0; i < sc.K; i++) {
+        for (int i = 0; i < sc.K; i++)
+        {
             int node = nodeBase | i;
             FlatPos2[node] = (sc.Gx[i] << 16) | sc.Gy[i];
-
-            // 掩码逐边走：角落入口的两条跨界边都登记；偏移按边现算（Top/Bottom用x偏移，Left/Right用y偏移）
             int mask = sc.Sides[i];
-            for (int sb = 0; sb < 4; sb++) {
+            for (int sb = 0; sb < 4; sb++)
+            {
                 if ((mask & (1 << sb)) == 0) continue;
                 int nc = NeighborCid2(c, (Side)sb);
                 if (nc < 0) continue;
@@ -134,35 +366,39 @@ public sealed class HpaStar2Level {
                 int partner = (nc << 9) | m;
                 long bp = BoundaryPartner[node];
                 if ((int)bp < 0)
-                    // 高 32 位保持 -1 哨兵，只写低半
                     BoundaryPartner[node] = (bp & unchecked((long)0xFFFFFFFF00000000)) | (uint)partner;
                 else if ((int)(bp >> 32) < 0)
                     BoundaryPartner[node] = (bp & 0xFFFFFFFF) | ((long)partner << 32);
-                else DroppedBoundaryEdges++; // 掩码>2bit（退化地图尺寸）：丢弃并计数，正确性由Uncertain兜底
+                else
+                    DroppedBoundaryEdges++;
             }
         }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal int Cid1Of(int x, int y) => (y / Cs1) * Ncx1 + (x / Cs1);
+    internal int Cid1Of(int x, int y) => (y >> 5) * Ncx1 + (x >> 5);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal int Cid2Of(int x, int y) => (y / Cs2) * Ncx2 + (x / Cs2);
+    internal int Cid2Of(int x, int y) => (y >> 7) * Ncx2 + (x >> 7);
 
-    internal (int, int, int, int) ClusterBounds1(int c) {
-        int cx = c % Ncx1, cy = c / Ncx1, x0 = cx * Cs1, y0 = cy * Cs1;
+    internal (int, int, int, int) ClusterBounds1(int c)
+    {
+        int cx = c % Ncx1, cy = c / Ncx1, x0 = cx << 5, y0 = cy << 5;
         return (x0, y0, Math.Min(x0 + Cs1, W), Math.Min(y0 + Cs1, H));
     }
 
-    internal (int, int, int, int) ClusterBounds2(int c) {
-        int cx = c % Ncx2, cy = c / Ncx2, x0 = cx * Cs2, y0 = cy * Cs2;
+    internal (int, int, int, int) ClusterBounds2(int c)
+    {
+        int cx = c % Ncx2, cy = c / Ncx2, x0 = cx << 7, y0 = cy << 7;
         return (x0, y0, Math.Min(x0 + Cs2, W), Math.Min(y0 + Cs2, H));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal int NeighborCid1(int c, Side s) {
+    internal int NeighborCid1(int c, Side s)
+    {
         int cx = c % Ncx1, cy = c / Ncx1;
-        return s switch {
+        return s switch
+        {
             Side.Top => cy > 0 ? c - Ncx1 : -1,
             Side.Bottom => cy < Ncy1 - 1 ? c + Ncx1 : -1,
             Side.Left => cx > 0 ? c - 1 : -1,
@@ -171,9 +407,11 @@ public sealed class HpaStar2Level {
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal int NeighborCid2(int c, Side s) {
+    internal int NeighborCid2(int c, Side s)
+    {
         int cx = c % Ncx2, cy = c / Ncx2;
-        return s switch {
+        return s switch
+        {
             Side.Top => cy > 0 ? c - Ncx2 : -1,
             Side.Bottom => cy < Ncy2 - 1 ? c + Ncx2 : -1,
             Side.Left => cx > 0 ? c - 1 : -1,
@@ -181,233 +419,19 @@ public sealed class HpaStar2Level {
         };
     }
 
-    private L1ClusterTable BuildL1Entrances(int c) {
-        var t = new L1ClusterTable { Cid = c };
-        (t.X0, t.Y0, t.X1, t.Y1) = ClusterBounds1(c);
-        for (int i = 0; i < t.Slot.Length; i++) t.Slot[i] = -1;
-
-        Span<byte> tmpLx = stackalloc byte[L1ClusterTable.MaxK];
-        Span<byte> tmpLy = stackalloc byte[L1ClusterTable.MaxK];
-        Span<byte> tmpSides = stackalloc byte[L1ClusterTable.MaxK];
-        Span<byte> tmpOffs = stackalloc byte[L1ClusterTable.MaxK];
-        Span<int> tmpGx = stackalloc int[L1ClusterTable.MaxK];
-        Span<int> tmpGy = stackalloc int[L1ClusterTable.MaxK];
-        Span<bool> open = stackalloc bool[Cs1];
-
-        if (t.Y0 > 0)
-            ScanL1Side(t, Side.Top, FillRow(t.X0, t.X1, t.Y0, -1, open), open, t.X0, t.Y0, true, _entranceSpacing,
-                tmpLx, tmpLy, tmpSides, tmpOffs, tmpGx, tmpGy);
-        if (t.X1 < W)
-            ScanL1Side(t, Side.Right, FillCol(t.X1 - 1, t.Y0, t.Y1, +1, open), open, t.X1 - 1, t.Y0, false,
-                _entranceSpacing, tmpLx, tmpLy, tmpSides, tmpOffs, tmpGx, tmpGy);
-        if (t.Y1 < H)
-            ScanL1Side(t, Side.Bottom, FillRow(t.X0, t.X1, t.Y1 - 1, +1, open), open, t.X0, t.Y1 - 1, true,
-                _entranceSpacing, tmpLx, tmpLy, tmpSides, tmpOffs, tmpGx, tmpGy);
-        if (t.X0 > 0)
-            ScanL1Side(t, Side.Left, FillCol(t.X0, t.Y0, t.Y1, -1, open), open, t.X0, t.Y0, false, _entranceSpacing,
-                tmpLx, tmpLy, tmpSides, tmpOffs, tmpGx, tmpGy);
-
-        int k = t.K;
-        t.Lx = tmpLx[..k].ToArray();
-        t.Ly = tmpLy[..k].ToArray();
-        t.Sides = tmpSides[..k].ToArray();
-        t.Offs = tmpOffs[..k].ToArray();
-        t.Gx = tmpGx[..k].ToArray();
-        t.Gy = tmpGy[..k].ToArray();
-        t.Dist = new ushort[k * k];
-        Array.Fill(t.Dist, (ushort)0xFFFF);
-        return t;
-    }
-
-    private int FillRow(int x0, int x1, int y, int dy, Span<bool> open) {
-        int n = x1 - x0;
-        for (int i = 0; i < n; i++) open[i] = Walk[x0 + i + y * W] == 1 && Walk[x0 + i + (y + dy) * W] == 1;
-        return n;
-    }
-
-    private int FillCol(int x, int y0, int y1, int dx, Span<bool> open) {
-        int n = y1 - y0;
-        for (int i = 0; i < n; i++) open[i] = Walk[x + (y0 + i) * W] == 1 && Walk[x + dx + (y0 + i) * W] == 1;
-        return n;
-    }
-
-    // spacing>0 时，长开口段除两端外每隔 spacing 格补一个内部入口（治开阔地形绕路；0=与原版一致）。
-    // 两侧cluster对同一条边的开口掩码一致、规则确定，所以入口偏移天然对齐，Slot配对不受影响。
-    private static void ScanL1Side(L1ClusterTable t, Side s, int n, Span<bool> open, int bx, int by, bool horiz,
-        int spacing,
-        Span<byte> tmpLx, Span<byte> tmpLy, Span<byte> tmpSides, Span<byte> tmpOffs, Span<int> tmpGx, Span<int> tmpGy) {
-        int i = 0;
-        while (i < n && t.K < L1ClusterTable.MaxK) {
-            if (open[i]) {
-                int j = i;
-                while (j + 1 < n && open[j + 1]) j++;
-                int len = j - i + 1;
-                if (len <= 5) PutL1(t, s, (i + j) / 2, bx, by, horiz, tmpLx, tmpLy, tmpSides, tmpOffs, tmpGx, tmpGy);
-                else {
-                    PutL1(t, s, i, bx, by, horiz, tmpLx, tmpLy, tmpSides, tmpOffs, tmpGx, tmpGy);
-                    if (spacing > 0)
-                        for (int o = i + spacing; o < j && t.K < L1ClusterTable.MaxK; o += spacing)
-                            PutL1(t, s, o, bx, by, horiz, tmpLx, tmpLy, tmpSides, tmpOffs, tmpGx, tmpGy);
-                    if (t.K < L1ClusterTable.MaxK)
-                        PutL1(t, s, j, bx, by, horiz, tmpLx, tmpLy, tmpSides, tmpOffs, tmpGx, tmpGy);
-                }
-
-                i = j + 1;
-            }
-            else i++;
-        }
-    }
-
-    private static void PutL1(L1ClusterTable t, Side s, int off, int bx, int by, bool horiz,
-        Span<byte> tmpLx, Span<byte> tmpLy, Span<byte> tmpSides, Span<byte> tmpOffs, Span<int> tmpGx, Span<int> tmpGy) {
-        int gx = horiz ? bx + off : bx, gy = horiz ? by : by + off;
-        byte lx = (byte)(gx - t.X0), ly = (byte)(gy - t.Y0);
-        // 角落格去重：必须把新边并进掩码，并补上该边的Slot反查——两条边的跨界边都保留
-        for (int i = 0; i < t.K; i++)
-            if (tmpLx[i] == lx && tmpLy[i] == ly) {
-                tmpSides[i] |= (byte)(1 << (int)s);
-                t.Slot[(int)s * 32 + off] = (sbyte)i;
-                return;
-            }
-
-        if (t.K >= L1ClusterTable.MaxK) return;
-        int idx = t.K++;
-        tmpLx[idx] = lx;
-        tmpLy[idx] = ly;
-        tmpSides[idx] = (byte)(1 << (int)s);
-        tmpOffs[idx] = (byte)off;
-        tmpGx[idx] = gx;
-        tmpGy[idx] = gy;
-        t.Slot[(int)s * 32 + off] = (sbyte)idx;
-    }
-
-    // Dijkstra（Dial 桶环优先队列）：bucketCount = MaxEdgeWeight+1。最小边权≥1 保证待处理距离始终落在
-    // 宽度 bucketCount 的滑动窗口内，slot = dist % bucketCount 无冲突；桶内 LIFO + 懒删除（decrease-key 旧拷贝
-    // 弹出时按 stamp/dist 校验跳过）。当前均匀代价（权1，两桶）下与 BFS 同阶同常数；
-    // Dial 队列可扩展到小整数边权；带权支持还需同步调整距离对称性、跨界代价和路径平滑。
-    // 内存：dists 按 area 定界 + generation-stamp 免清零（旧实现 area*k，k 最大128时约256KB/cluster），
-    // 流场首访直写 NibbleFlowField（旧实现经 area*k 临时 nibbles 二次压缩）。
-    private const int MaxEdgeWeight = 1;
-    internal bool UsesUnitWeights => MaxEdgeWeight == 1;
-
-    private void BuildL1FlowField(L1ClusterTable t) {
-        if (t.K == 0) return;
-        int bw = t.X1 - t.X0, bh = t.Y1 - t.Y0;
-        int area = bw * bh;
-        int k = t.K;
-        const int bucketCount = MaxEdgeWeight + 1;
-
-        ushort[] dists = new ushort[area];
-        int[] distStamp = new int[area];
-        var buckets = new List<int>[bucketCount];
-        for (int i = 0; i < bucketCount; i++) buckets[i] = new List<int>(area);
-
-        int totalCells = area * k;
-        t.NibbleFlowField = new byte[(totalCells + 1) >> 1];
-        t.FlowDist = new ushort[totalCells];
-        Array.Fill(t.FlowDist, ushort.MaxValue);
-
-        for (int e = 0; e < k; e++) {
-            int gen = e + 1;
-            int eBase = e * area;
-            int root = t.Ly[e] * bw + t.Lx[e];
-
-            dists[root] = 0;
-            distStamp[root] = gen;
-
-            WriteNibble(t.NibbleFlowField, eBase + root, 5);
-            t.FlowDist[eBase + root] = 0;
-
-            buckets[0].Add(root);
-
-            int d = 0, emptyRun = 0;
-            while (emptyRun < bucketCount) {
-                var b = buckets[d % bucketCount];
-                if (b.Count == 0) {
-                    d++;
-                    emptyRun++;
-                    continue;
-                }
-
-                emptyRun = 0;
-                int u = b[^1];
-                b.RemoveAt(b.Count - 1);
-                if (distStamp[u] != gen || dists[u] != d) continue; // 懒删除：过期堆项
-
-                int ux = u % bw, uy = u / bw;
-                RelaxL1Flow(t, eBase, gen, d, ux + 1, uy, Dir.Left, bw, bh, dists, distStamp, buckets);
-                RelaxL1Flow(t, eBase, gen, d, ux - 1, uy, Dir.Right, bw, bh, dists, distStamp, buckets);
-                RelaxL1Flow(t, eBase, gen, d, ux, uy + 1, Dir.Up, bw, bh, dists, distStamp, buckets);
-                RelaxL1Flow(t, eBase, gen, d, ux, uy - 1, Dir.Down, bw, bh, dists, distStamp, buckets);
-            }
-
-            for (int j = 0; j < k; j++) {
-                int rootJ = t.Ly[j] * bw + t.Lx[j];
-                if (distStamp[rootJ] == gen) {
-                    ushort dj = dists[rootJ];
-                    t.Dist[j * k + e] = dj;
-                    t.Dist[e * k + j] = dj;
-                }
-            }
-
-            for (int i = 0; i < bucketCount; i++) buckets[i].Clear();
-        }
-
-    }
-
-    private void RelaxL1Flow(
-        L1ClusterTable t,
-        int eBase,
-        int gen,
-        int du,
-        int vx,
-        int vy,
-        Dir stepToParent,
-        int bw,
-        int bh,
-        ushort[] dists,
-        int[] distStamp,
-        List<int>[] buckets) {
-        if (vx < 0 || vy < 0 || vx >= bw || vy >= bh)
-            return;
-
-        int v = vy * bw + vx;
-
-        if (Walk[t.X0 + vx + (t.Y0 + vy) * W] != 1)
-            return;
-
-        int nd = du + MaxEdgeWeight;
-
-        if (distStamp[v] == gen && dists[v] <= nd)
-            return;
-
-        dists[v] = (ushort)nd;
-        distStamp[v] = gen;
-
-        t.FlowDist[eBase + v] = (ushort)nd;
-
-        WriteNibble(
-            t.NibbleFlowField,
-            eBase + v,
-            (byte)((int)stepToParent + 1));
-
-        buckets[nd % buckets.Length].Add(v);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void WriteNibble(byte[] field, int idx, byte val) {
-        if ((idx & 1) == 0) field[idx >> 1] = (byte)((field[idx >> 1] & 0xF0) | val);
-        else field[idx >> 1] = (byte)((field[idx >> 1] & 0x0F) | (byte)(val << 4));
-    }
-
-    private L2SuperClusterTable BuildL2SuperCluster(int c2, bool parallelInner = false,
-        L2SuperClusterTable? oldSc = null, L1ClusterTable[]? oldL1 = null) {
-        var sc = new L2SuperClusterTable { Cid = c2 };
+    private L2SuperClusterTable BuildL2SuperCluster(int c2, bool parallelInner = false, L2SuperClusterTable? oldSc = null, L1ClusterTable[]? oldL1 = null)
+    {
+        // 共享有预算的备用池优先匹配同超簇；发布后旧表回池。
+        var sc = RentL2Table(c2);
+        sc.ReserveUpdateCapacity = oldSc != null;
+        sc.Cid = c2;
+        sc.K = 0;
+        Array.Clear(sc.L1Offsets);
         (sc.X0, sc.Y0, sc.X1, sc.Y1) = ClusterBounds2(c2);
         for (int i = 0; i < sc.Slot.Length; i++) sc.Slot[i] = -1;
 
-        int startC1X = sc.X0 / Cs1, endC1X = (sc.X1 - 1) / Cs1;
-        int startC1Y = sc.Y0 / Cs1, endC1Y = (sc.Y1 - 1) / Cs1;
+        int startC1X = sc.X0 >> 5, endC1X = (sc.X1 - 1) >> 5;
+        int startC1Y = sc.Y0 >> 5, endC1Y = (sc.Y1 - 1) >> 5;
         int numC1X = endC1X - startC1X + 1;
 
         Span<int> tmpGx = stackalloc int[L2SuperClusterTable.MaxK];
@@ -415,43 +439,34 @@ public sealed class HpaStar2Level {
         Span<int> tmpL1Cid = stackalloc int[L2SuperClusterTable.MaxK];
         Span<int> tmpL1EntIdx = stackalloc int[L2SuperClusterTable.MaxK];
         Span<byte> tmpSides = stackalloc byte[L2SuperClusterTable.MaxK];
-        Span<byte> tmpOffs = stackalloc byte[L2SuperClusterTable.MaxK];
 
         int totalL1 = 0;
         int locIdx = 0;
-        for (int c1Y = startC1Y; c1Y <= endC1Y; c1Y++) {
-            for (int c1X = startC1X; c1X <= endC1X; c1X++) {
+        for (int c1Y = startC1Y; c1Y <= endC1Y; c1Y++)
+        {
+            for (int c1X = startC1X; c1X <= endC1X; c1X++)
+            {
                 int c1 = c1Y * Ncx1 + c1X;
                 var t1 = L1Tables[c1];
                 sc.L1Offsets[locIdx++] = totalL1;
                 totalL1 += t1.K;
 
-                for (int e1 = 0; e1 < t1.K; e1++) {
+                for (int e1 = 0; e1 < t1.K; e1++)
+                {
                     int gx = t1.Gx[e1], gy = t1.Gy[e1];
-                    int l1Mask = t1.Sides[e1];
-
-                    // L2角落上的入口同时属于两条L2边：else-if只记一条会丢边，改为掩码并集
-                    int l2Mask = 0;
-                    if (gy == sc.Y0 && sc.Y0 > 0 && (l1Mask & (1 << (int)Side.Top)) != 0) l2Mask |= 1 << (int)Side.Top;
-                    if (gx == sc.X1 - 1 && sc.X1 < W && (l1Mask & (1 << (int)Side.Right)) != 0)
-                        l2Mask |= 1 << (int)Side.Right;
-                    if (gy == sc.Y1 - 1 && sc.Y1 < H && (l1Mask & (1 << (int)Side.Bottom)) != 0)
-                        l2Mask |= 1 << (int)Side.Bottom;
-                    if (gx == sc.X0 && sc.X0 > 0 && (l1Mask & (1 << (int)Side.Left)) != 0)
-                        l2Mask |= 1 << (int)Side.Left;
+                    int l2Mask = L2BoundaryMask(sc, gx, gy, t1.Sides[e1]);
                     if (l2Mask == 0) continue;
-
-                    // 外层每个 (c1,e1) 只访问一次，角落的两条边已合并进 l2Mask。
                     if (sc.K >= L2SuperClusterTable.MaxK) continue;
+
                     int idx = sc.K++;
                     tmpGx[idx] = gx;
                     tmpGy[idx] = gy;
                     tmpL1Cid[idx] = c1;
                     tmpL1EntIdx[idx] = e1;
                     tmpSides[idx] = (byte)l2Mask;
-                    tmpOffs[idx] = 0; // 偏移随边而异，使用时按边现算，这里只作占位
 
-                    for (int sb = 0; sb < 4; sb++) {
+                    for (int sb = 0; sb < 4; sb++)
+                    {
                         if ((l2Mask & (1 << sb)) == 0) continue;
                         int off = (sb & 1) == 0 ? gx - sc.X0 : gy - sc.Y0;
                         sc.Slot[sb * 128 + off] = (short)idx;
@@ -459,7 +474,6 @@ public sealed class HpaStar2Level {
                 }
             }
         }
-
         sc.L1Offsets[locIdx] = totalL1;
         sc.TotalL1Nodes = totalL1;
 
@@ -469,13 +483,14 @@ public sealed class HpaStar2Level {
         sc.L1Cid = tmpL1Cid[..k].ToArray();
         sc.L1EntIdx = tmpL1EntIdx[..k].ToArray();
         sc.Sides = tmpSides[..k].ToArray();
-        sc.Offs = tmpOffs[..k].ToArray();
         sc.CompId = new int[k];
 
-        sc.L1NodeToGlobal = new int[totalL1];
+        sc.L1NodeToGlobal = GC.AllocateUninitializedArray<int>(totalL1);
         int flatCursor = 0;
-        for (int c1Y = startC1Y; c1Y <= endC1Y; c1Y++) {
-            for (int c1X = startC1X; c1X <= endC1X; c1X++) {
+        for (int c1Y = startC1Y; c1Y <= endC1Y; c1Y++)
+        {
+            for (int c1X = startC1X; c1X <= endC1X; c1X++)
+            {
                 int c1 = c1Y * Ncx1 + c1X;
                 var t1 = L1Tables[c1];
                 for (int e1 = 0; e1 < t1.K; e1++)
@@ -483,383 +498,671 @@ public sealed class HpaStar2Level {
             }
         }
 
-        sc.L2EntToFlatL1 = new int[k];
-        for (int i = 0; i < k; i++) {
+        sc.L2EntToFlatL1 = GC.AllocateUninitializedArray<int>(k);
+        for (int i = 0; i < k; i++)
+        {
             int c1 = sc.L1Cid[i];
             int c1X = c1 % Ncx1, c1Y = c1 / Ncx1;
             int localC1 = (c1Y - startC1Y) * numC1X + (c1X - startC1X);
             sc.L2EntToFlatL1[i] = sc.L1Offsets[localC1] + sc.L1EntIdx[i];
         }
 
-        sc.L2ToL1Dist = new ushort[k * totalL1];
-        sc.L2ToL1Parent = new short[k * totalL1];
-        Array.Fill(sc.L2ToL1Dist, (ushort)0xFFFF);
-        Array.Fill(sc.L2ToL1Parent, (short)-1);
+        // 行计算完整覆盖逻辑区间，包括不可达项；复用容量时不读取旧尾部。
+        sc.EnsureDistanceCapacity();
+        sc.EnsureAdjacencyCapacity(0);
+        sc.AdjOffset[0] = 0;
+        sc.LocalGroup = new ushort[k];
 
-        if (k > 0) {
+        if (k > 0)
+        {
             BuildL2IntraDistances(sc, startC1X, startC1Y, endC1X, endC1Y, parallelInner, oldSc, oldL1);
 
-            // 生成列式转置副本（查询插入用）：值集与行式表逐项对应，仅布局不同
-            sc.L2ToL1DistT = new ushort[k * totalL1];
-            for (int i = 0; i < k; i++) {
-                int rowOff = i * totalL1;
-                for (int flat = 0; flat < totalL1; flat++)
-                    sc.L2ToL1DistT[flat * k + i] = sc.L2ToL1Dist[rowOff + flat];
-            }
-            sc.LocalGroup = new ushort[k];
-            for (int i = 0; i < k; i++) {
-                if (sc.LocalGroup[i] != 0) continue;
-                ushort rep = (ushort)(i + 1);
-                sc.LocalGroup[i] = rep;
-                for (int j = i + 1; j < k; j++)
-                    if (sc.L2ToL1DistT[sc.L2EntToFlatL1[j] * k + i] != 0xFFFF)
-                        sc.LocalGroup[j] = rep;
-            }
-            sc.L2ToL1Dist = Array.Empty<ushort>();
+            LabelL2LocalGroups(sc);
         }
-
+        else
+        {
+            sc.AdjTarget = Array.Empty<short>();
+            sc.AdjWeight = Array.Empty<int>();
+            sc.PackedAdjacency = Array.Empty<uint>();
+        }
         return sc;
     }
 
-    // Dijkstra 每入口一行的线程私有缓冲：并行模式下由 Parallel.For 的线程局部状态持有，
-    // 各入口写不相交的表行（L2ToL1Dist/Parent 的第 i 行、adjTargets[i]），结果与串行逐字节一致。
-    private sealed class L2RowBuffers {
-        public readonly int[] Dist, DistStamp;
-        public readonly short[] ParentFlat;
-        public long[] Heap;
-        public int HCount;
+    private sealed class L2BuildGraph
+    {
+        public L1ClusterTable[] Tables = Array.Empty<L1ClusterTable>();
+        public int[] FlatBase = Array.Empty<int>(), Partners = Array.Empty<int>();
+        public ushort[] PartnerCosts = Array.Empty<ushort>();
+        public bool[] BucketExpandable = [];
+        public readonly List<(int u, int v, int before, int after)> Changed = new();
+        public readonly bool[] Needs = new bool[L2SuperClusterTable.MaxK];
+        public L2SuperClusterTable? Previous;
+        public int[] NewToOld = Array.Empty<int>(), OldToNew = Array.Empty<int>();
+        public readonly int[] PreviousRows = new int[2048];
+        public readonly Dictionary<int, int> StableIds = new();
+        public readonly List<(int u, int v, int cost)> Decreased = new();
+        public readonly List<int> RepairTargets = new();
 
-        public L2RowBuffers(int totalL1) {
-            Dist = new int[totalL1];
-            DistStamp = new int[totalL1];
-            ParentFlat = new short[totalL1];
-            // 打包二叉堆：距离占高32位、flat索引占低32位。supercluster 内任意最短路
-            // 不超过其面积 128×128=16384（边权均为网格精确距离），远低于 2^31，符号安全。
-            Heap = new long[Math.Max(16, 4 * totalL1)];
+        public void Ensure(int nodeCount)
+        {
+            nodeCount = (nodeCount + 127) & ~127;
+            if (Tables.Length < nodeCount)
+            {
+                Tables = new L1ClusterTable[nodeCount];
+                FlatBase = new int[nodeCount];
+            }
+
+            if (Partners.Length < nodeCount * 4)
+            {
+                Partners = new int[nodeCount * 4];
+                PartnerCosts = new ushort[nodeCount * 4];
+            }
         }
+
     }
 
-    private sealed class L2BuildGraph {
-        public readonly L1ClusterTable[] Tables;
-        public readonly int[] FlatBase, Partners;
-
-        public L2BuildGraph(int nodeCount) {
-            Tables = new L1ClusterTable[nodeCount];
-            FlatBase = new int[nodeCount];
-            Partners = new int[nodeCount * 4];
-            Array.Fill(Partners, -1);
-        }
-    }
-
-    private L2BuildGraph BuildL2LocalGraph(L2SuperClusterTable sc, L1ClusterTable[] tables,
-        int startC1X, int startC1Y, int endC1X, int endC1Y) {
-        var graph = new L2BuildGraph(sc.TotalL1Nodes);
+    private void BuildL2LocalGraph(L2SuperClusterTable sc, L1ClusterTable[] tables, int startC1X, int startC1Y, int endC1X, int endC1Y, L2BuildGraph graph)
+    {
+        int nodeCount = sc.TotalL1Nodes;
+        graph.Ensure(nodeCount);
+        var partners = graph.Partners;
+        for (int i = 0; i < nodeCount * 4; i++) partners[i] = -1;
         int numC1X = endC1X - startC1X + 1;
-        for (int u = 0; u < sc.TotalL1Nodes; u++) {
+        for (int u = 0; u < sc.TotalL1Nodes; u++)
+        {
             int global = sc.L1NodeToGlobal[u];
             int uc = global >> 7, ui = global & 127;
             var table = tables[uc];
             int ucx = uc % Ncx1, ucy = uc / Ncx1;
             int localC1 = (ucy - startC1Y) * numC1X + ucx - startC1X;
+
             graph.Tables[u] = table;
             graph.FlatBase[u] = sc.L1Offsets[localC1];
 
             int mask = table.Sides[ui];
-            for (int sb = 0; sb < 4; sb++) {
+            for (int sb = 0; sb < 4; sb++)
+            {
                 if ((mask & (1 << sb)) == 0) continue;
                 int nc = NeighborCid1(uc, (Side)sb);
                 if (nc < 0) continue;
                 int ncx = nc % Ncx1, ncy = nc / Ncx1;
                 if (ncx < startC1X || ncx > endC1X || ncy < startC1Y || ncy > endC1Y) continue;
-                int off = (sb & 1) == 0 ? table.Lx[ui] : table.Ly[ui];
-                int match = tables[nc].Slot[((sb + 2) & 3) * 32 + off];
-                if (match < 0) continue;
                 int ncLocal = (ncy - startC1Y) * numC1X + ncx - startC1X;
-                graph.Partners[u * 4 + sb] = sc.L1Offsets[ncLocal] + match;
+                graph.Partners[u * 4 + sb] = FindLocalPartner(table, ui, sb, tables[nc], sc.L1Offsets[ncLocal], out ushort cost);
+                graph.PartnerCosts[u * 4 + sb] = cost;
             }
         }
-        return graph;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int FindLocalPartner(L1ClusterTable table, int entrance, int side, L1ClusterTable neighbor, int flatBase, out ushort cost)
+    {
+        cost = 0;
+        if ((table.Sides[entrance] & (1 << side)) == 0) return -1;
+        int off = (side & 1) == 0 ? table.Lx[entrance] : table.Ly[entrance];
+        int match = neighbor.Slot[((side + 2) & 3) * 32 + off];
+        if (match < 0) return -1;
+        cost = neighbor.Dist[match * neighbor.K + match];
+        return flatBase + match;
     }
 
     private static bool SameL2LocalLayout(L2SuperClusterTable a, L2SuperClusterTable b) =>
-        L2EntranceSetEqual(a, b) && a.TotalL1Nodes == b.TotalL1Nodes &&
+        L2EntranceSetEqual(a, b) &&
+        a.TotalL1Nodes == b.TotalL1Nodes &&
         a.L1Offsets.AsSpan().SequenceEqual(b.L1Offsets) &&
         a.L1NodeToGlobal.AsSpan().SequenceEqual(b.L1NodeToGlobal) &&
         a.L2EntToFlatL1.AsSpan().SequenceEqual(b.L2EntToFlatL1);
 
-    private static bool[] SelectL2Rows(L2SuperClusterTable sc, L2SuperClusterTable oldSc,
-        L2BuildGraph graph, L2BuildGraph oldGraph) {
-        var changed = new List<(int u, int v, int before, int after)>();
-        for (int u = 0; u < sc.TotalL1Nodes; u++) {
-            int ui = sc.L1NodeToGlobal[u] & 127;
-            var newTable = graph.Tables[u];
-            var oldTable = oldGraph.Tables[u];
-            int newBase = graph.FlatBase[u];
-            for (int j = 0; j < newTable.K; j++) {
-                if (j == ui) continue;
-                int before = oldTable.Dist[ui * oldTable.K + j];
-                int after = newTable.Dist[ui * newTable.K + j];
-                if (before != after) changed.Add((u, newBase + j, before, after));
+    private bool[] SelectL2Rows(
+        L2SuperClusterTable sc, L2SuperClusterTable oldSc, L2BuildGraph graph, L1ClusterTable[] oldL1,
+        int startC1X, int startC1Y, int endC1X, int endC1Y)
+    {
+        var changed = graph.Changed;
+        changed.Clear();
+        int width = endC1X - startC1X + 1;
+        int height = endC1Y - startC1Y + 1;
+        Span<int> neighbors = stackalloc int[4];
+        Span<int> neighborBases = stackalloc int[4];
+        for (int y = 0; y < height; y++)
+        for (int x = 0; x < width; x++)
+        {
+            int cid = (startC1Y + y) * Ncx1 + startC1X + x;
+            var oldTable = oldL1[cid];
+            var newTable = L1Tables[cid];
+            bool clusterChanged = !ReferenceEquals(oldTable, newTable);
+            int local = y * width + x, start = sc.L1Offsets[local];
+            neighbors[0] = y > 0 ? cid - Ncx1 : -1;
+            neighbors[1] = x + 1 < width ? cid + 1 : -1;
+            neighbors[2] = y + 1 < height ? cid + Ncx1 : -1;
+            neighbors[3] = x > 0 ? cid - 1 : -1;
+            if (neighbors[0] >= 0) neighborBases[0] = sc.L1Offsets[local - width];
+            if (neighbors[1] >= 0) neighborBases[1] = sc.L1Offsets[local + 1];
+            if (neighbors[2] >= 0) neighborBases[2] = sc.L1Offsets[local + width];
+            if (neighbors[3] >= 0) neighborBases[3] = sc.L1Offsets[local - 1];
+
+            int dirtySides = 0;
+            for (int side = 0; side < 4; side++)
+            {
+                int neighbor = neighbors[side];
+                if (neighbor >= 0 && (clusterChanged || !ReferenceEquals(L1Tables[neighbor], oldL1[neighbor])))
+                    dirtySides |= 1 << side;
             }
-            for (int side = 0; side < 4; side++) {
-                int beforeV = oldGraph.Partners[u * 4 + side];
-                int afterV = graph.Partners[u * 4 + side];
-                if (beforeV == afterV) continue;
-                if (beforeV >= 0) changed.Add((u, beforeV, 1, 0xFFFF));
-                if (afterV >= 0) changed.Add((u, afterV, 0xFFFF, 1));
+            if (!clusterChanged && dirtySides == 0) continue;
+
+            for (int i = 0; i < newTable.K; i++)
+            {
+                int u = start + i;
+                if (clusterChanged)
+                {
+                    for (int j = 0; j < newTable.K; j++)
+                    {
+                        if (i == j) continue;
+                        int before = oldTable.Dist[i * oldTable.K + j];
+                        int after = newTable.Dist[i * newTable.K + j];
+                        if (before != after)
+                            changed.Add((u, start + j, before == ushort.MaxValue ? int.MaxValue : before,
+                                after == ushort.MaxValue ? int.MaxValue : after));
+                    }
+                }
+
+                int sides = dirtySides & (oldTable.Sides[i] | newTable.Sides[i]);
+                while (sides != 0)
+                {
+                    int side = BitOperations.TrailingZeroCount(sides);
+                    sides &= sides - 1;
+                    int neighbor = neighbors[side], flatBase = neighborBases[side];
+                    int before = FindLocalPartner(oldTable, i, side, oldL1[neighbor], flatBase, out ushort beforeCost);
+                    int after = FindLocalPartner(newTable, i, side, L1Tables[neighbor], flatBase, out ushort afterCost);
+                    if (before == after)
+                    {
+                        if (before >= 0 && beforeCost != afterCost)
+                            changed.Add((u, after, beforeCost, afterCost));
+                        continue;
+                    }
+                    if (before >= 0) changed.Add((u, before, beforeCost, int.MaxValue));
+                    if (after >= 0) changed.Add((u, after, int.MaxValue, afterCost));
+                }
             }
         }
 
-        var needs = new bool[sc.K];
-        if (changed.Count > 2 * sc.TotalL1Nodes) {
-            Array.Fill(needs, true);
+        var needs = graph.Needs;
+        Array.Clear(needs, 0, sc.K);
+        if (changed.Count > 2 * sc.TotalL1Nodes)
+        {
+            Array.Fill(needs, true, 0, sc.K);
             return needs;
         }
-        int total = sc.TotalL1Nodes;
-        for (int i = 0; i < sc.K; i++) {
-            foreach (var edge in changed) {
-                int du = oldSc.L2ToL1DistT[edge.u * sc.K + i];
-                int dv = oldSc.L2ToL1DistT[edge.v * sc.K + i];
-                int row = i * total;
-                if (edge.after > edge.before && oldSc.L2ToL1Parent[row + edge.v] == edge.u) {
-                    needs[i] = true;
-                    break;
-                }
-                if (edge.after < edge.before && du != 0xFFFF && du + edge.after <= dv) {
-                    needs[i] = true;
-                    break;
-                }
-            }
-        }
+
+        SelectChangedRows(oldSc, CollectionsMarshal.AsSpan(changed), needs);
         return needs;
     }
 
-    // Dijkstra（label-setting）：替代原 SPFA 队列松弛——每个节点 settle 一次，
-    // 在迷宫等 Dist 权重差异大的地图上消除重复入队退化。
-    // 节点键改用 flat 局部索引（0..TotalL1Nodes-1，≤16×128=2048），距离/父指针表按此定界，
-    // 不再按 NC1*128 全图分配（2048² 地图旧实现每 supercluster 临时分配约2.5MB）；
-    // generation-stamp 复用，逐根免清零。
-    // parallelInner：各入口的 Dijkstra 互相独立，增量更新只脏 1~2 个超簇时外层并行用不上，
-    // 由内层并行摊到多核（全量 Build 外层已并行，传 false 避免过度订阅）。
-    private void BuildL2IntraDistances(L2SuperClusterTable sc, int startC1X, int startC1Y, int endC1X,
-        int endC1Y, bool parallelInner, L2SuperClusterTable? oldSc, L1ClusterTable[]? oldL1) {
+    private void BuildL2IntraDistances(
+        L2SuperClusterTable sc, int startC1X, int startC1Y, int endC1X, int endC1Y,
+        bool parallelInner, L2SuperClusterTable? oldSc, L1ClusterTable[]? oldL1)
+    {
         int kSc = sc.K;
         int totalL1 = sc.TotalL1Nodes;
-        var graph = BuildL2LocalGraph(sc, L1Tables, startC1X, startC1Y, endC1X, endC1Y);
+        bool timing = UpdatePhaseStats.Enabled;
+        long tf0 = timing ? Stopwatch.GetTimestamp() : 0;
+        var graph = RentL2Graph();
+        BuildL2LocalGraph(sc, L1Tables, startC1X, startC1Y, endC1X, endC1Y, graph);
+        if (timing) Interlocked.Add(ref UpdatePhaseStats.L2GraphTicks, Stopwatch.GetTimestamp() - tf0);
         bool[]? needs = null;
-        if (oldSc != null && oldL1 != null && SameL2LocalLayout(sc, oldSc)) {
-            var oldGraph = BuildL2LocalGraph(oldSc, oldL1, startC1X, startC1Y, endC1X, endC1Y);
-            needs = SelectL2Rows(sc, oldSc, graph, oldGraph);
-            for (int i = 0; i < kSc; i++) {
+
+        if (oldSc != null && oldL1 != null && SameL2LocalLayout(sc, oldSc))
+        {
+            if (timing) { Interlocked.Increment(ref UpdatePhaseStats.L2IntraCalls); Interlocked.Increment(ref UpdatePhaseStats.L2LayoutKept); Interlocked.Add(ref UpdatePhaseStats.L2ScKSum, kSc); }
+            long tsel0 = timing ? Stopwatch.GetTimestamp() : 0;
+            needs = SelectL2Rows(sc, oldSc, graph, oldL1, startC1X, startC1Y, endC1X, endC1Y);
+            if (timing) Interlocked.Add(ref UpdatePhaseStats.L2SelectTicks, Stopwatch.GetTimestamp() - tsel0);
+            if (oldSc.L2ToL1DistT.Length != 0) sc.PromoteDistances();
+            for (int i = 0; i < kSc; i++)
+            {
                 if (needs[i]) continue;
                 int row = i * totalL1;
-                for (int flat = 0; flat < totalL1; flat++)
-                    sc.L2ToL1Dist[row + flat] = oldSc.L2ToL1DistT[flat * kSc + i];
+                if (sc.CompactDistances.Length != 0)
+                {
+                    for (int flat = 0; flat < totalL1; flat++)
+                        sc.CompactDistances[flat * kSc + i] = oldSc.CompactDistances[flat * kSc + i];
+                }
+                else
+                {
+                    for (int flat = 0; flat < totalL1; flat++)
+                        sc.L2ToL1DistT[flat * kSc + i] = oldSc.ReadDistance(flat * kSc + i);
+                }
                 Array.Copy(oldSc.L2ToL1Parent, row, sc.L2ToL1Parent, row, totalL1);
             }
         }
-
-        var adjTargets = new List<short>[kSc];
-        var adjWeights = new List<ushort>[kSc];
-        for (int i = 0; i < kSc; i++) {
-            adjTargets[i] = new List<short>();
-            adjWeights[i] = new List<ushort>();
+        else if (oldSc != null && oldL1 != null)
+        {
+            if (timing) { Interlocked.Increment(ref UpdatePhaseStats.L2IntraCalls); Interlocked.Increment(ref UpdatePhaseStats.L2LayoutMismatch); Interlocked.Add(ref UpdatePhaseStats.L2LayoutMismatchRows, kSc); Interlocked.Add(ref UpdatePhaseStats.L2ScKSum, kSc); }
         }
 
         int dirtyRows = 0;
         if (needs == null) dirtyRows = kSc;
         else for (int i = 0; i < kSc; i++) if (needs[i]) dirtyRows++;
-        if (oldSc != null && UpdatePhaseStats.Enabled) {
+
+        if (oldSc != null && UpdatePhaseStats.Enabled)
+        {
             Interlocked.Add(ref UpdatePhaseStats.L2RowsRebuilt, dirtyRows);
             Interlocked.Add(ref UpdatePhaseStats.L2RowsReused, kSc - dirtyRows);
-        }
-        if (parallelInner && dirtyRows >= 16) {
-            Parallel.For(0, kSc,
-                () => new L2RowBuffers(totalL1),
-                (i, _, buf) => {
-                    if (needs == null || needs[i]) ComputeL2Row(sc, graph, i, buf);
-                    return buf;
-                },
-                _ => { });
-        }
-        else {
-            var buf = new L2RowBuffers(totalL1);
-            for (int i = 0; i < kSc; i++)
-                if (needs == null || needs[i]) ComputeL2Row(sc, graph, i, buf);
+            if (needs != null) { Interlocked.Increment(ref UpdatePhaseStats.L2NeedsEval); Interlocked.Add(ref UpdatePhaseStats.L2NeedsRows, dirtyRows); }
         }
 
-        for (int i = 0; i < kSc; i++) CollectL2AdjRow(sc, i, adjTargets[i], adjWeights[i]);
+        if (oldSc != null && oldL1 != null)
+            PrepareL2Repair(sc, oldSc, graph, oldL1, startC1X, startC1Y, endC1X, endC1Y);
+        bool useBuckets = needs == null && kSc >= 64 && totalL1 >= 512 &&
+            L2EdgesFitBuckets(graph, totalL1);
+        long trow0 = timing ? Stopwatch.GetTimestamp() : 0;
+        RunL2Rows(sc, graph, parallelInner, needs, null, kSc, useBuckets);
+        if (timing) Interlocked.Add(ref UpdatePhaseStats.L2RowTicks, Stopwatch.GetTimestamp() - trow0);
 
-        sc.AdjOffset = new int[kSc + 1];
-        int totalEdges = 0;
-        for (int i = 0; i < kSc; i++) {
-            sc.AdjOffset[i] = totalEdges;
-            totalEdges += adjTargets[i].Count;
-        }
-
-        sc.AdjOffset[kSc] = totalEdges;
-
-        sc.AdjTarget = new short[totalEdges];
-        sc.AdjWeight = new ushort[totalEdges];
-        for (int i = 0; i < kSc; i++) {
-            int off = sc.AdjOffset[i];
-            for (int idx = 0; idx < adjTargets[i].Count; idx++) {
-                sc.AdjTarget[off + idx] = adjTargets[i][idx];
-                sc.AdjWeight[off + idx] = adjWeights[i][idx];
-            }
-        }
+        long tcsr0 = timing ? Stopwatch.GetTimestamp() : 0;
+        BuildL2Csr(sc);
+        if (timing) Interlocked.Add(ref UpdatePhaseStats.L2CsrTicks, Stopwatch.GetTimestamp() - tcsr0);
+        ReturnL2Graph(graph);
     }
 
-    // 单个 L2 入口的 Dijkstra 行：写 sc.L2ToL1Dist/Parent 的第 i 行与 adjTargets[i]，
-    // 不触碰其他入口的状态——串行与并行（每线程私有 buf）结果逐字节一致。
-    private void ComputeL2Row(L2SuperClusterTable sc, L2BuildGraph graph, int i, L2RowBuffers buf) {
+    /// <summary>
+    /// 判断 c2 超簇在当前 L1 表下的布局（入口集合 / 偏移 / flat 映射）是否与原表完全一致；
+    /// 一致即可走就地更新（省去整表分配、全表填充、未变更行拷贝与 L2FullyEqual 大比较）。
+    /// 遍历顺序与 BuildL2SuperCluster 完全一致，逐项流式比对。
+    /// </summary>
+    private bool L2LayoutMatchesOld(L2SuperClusterTable old)
+    {
+        int startC1X = old.X0 >> 5, endC1X = (old.X1 - 1) >> 5;
+        int startC1Y = old.Y0 >> 5, endC1Y = (old.Y1 - 1) >> 5;
+
+        int totalL1 = 0, k = 0, locIdx = 0;
+        for (int c1Y = startC1Y; c1Y <= endC1Y; c1Y++)
+        {
+            for (int c1X = startC1X; c1X <= endC1X; c1X++, locIdx++)
+            {
+                if (old.L1Offsets[locIdx] != totalL1) return false;
+                int c1 = c1Y * Ncx1 + c1X;
+                var t1 = L1Tables[c1];
+                for (int e1 = 0; e1 < t1.K; e1++)
+                {
+                    int gx = t1.Gx[e1], gy = t1.Gy[e1];
+                    int l2Mask = L2BoundaryMask(old, gx, gy, t1.Sides[e1]);
+                    if (l2Mask == 0) continue;
+                    if (k >= L2SuperClusterTable.MaxK) continue;
+                    if (k >= old.K || old.Gx[k] != gx || old.Gy[k] != gy || old.Sides[k] != (byte)l2Mask
+                        || old.L1Cid[k] != c1 || old.L1EntIdx[k] != e1) return false;
+                    if (old.L2EntToFlatL1[k] != old.L1Offsets[locIdx] + e1) return false;
+                    k++;
+                }
+                totalL1 += t1.K;
+            }
+        }
+        if (old.L1Offsets[locIdx] != totalL1 || old.TotalL1Nodes != totalL1 || old.K != k) return false;
+
+        // L1NodeToGlobal 覆盖全部 L1 入口（含非 L2 入口）
+        int flat = 0;
+        for (int c1Y = startC1Y; c1Y <= endC1Y; c1Y++)
+        {
+            for (int c1X = startC1X; c1X <= endC1X; c1X++)
+            {
+                int c1 = c1Y * Ncx1 + c1X;
+                var t1 = L1Tables[c1];
+                for (int e1 = 0; e1 < t1.K; e1++, flat++)
+                    if (old.L1NodeToGlobal[flat] != ((c1 << 7) | e1)) return false;
+            }
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// 布局未变时的 L2 就地更新：只重算 needs 行（就地整行覆盖）并就地重建 CSR，
+    /// 复用全部数组；返回拓扑（可达目标集合）是否变化。
+    /// </summary>
+    private void UpdateL2InPlace(
+        L2SuperClusterTable sc, bool parallelInner,
+        out bool topoChanged, out bool compDirty, out bool graphChanged)
+    {
+        sc.ReserveUpdateCapacity = true;
+        int kSc = sc.K;
         int totalL1 = sc.TotalL1Nodes;
-        int[] dist = buf.Dist, distStamp = buf.DistStamp;
-        short[] parentFlat = buf.ParentFlat;
+        topoChanged = false;
+        compDirty = false;
+        graphChanged = false;
+        if (kSc == 0 || totalL1 == 0) return;
 
-        int gen = i + 1;
-        buf.HCount = 0;
-        int startFlat = sc.L2EntToFlatL1[i];
-        dist[startFlat] = 0;
-        distStamp[startFlat] = gen;
-        parentFlat[startFlat] = -2;
-        HpPushL2(buf.Heap, ref buf.HCount, startFlat, 0);
+        int startC1X = sc.X0 >> 5, startC1Y = sc.Y0 >> 5;
+        int endC1X = (sc.X1 - 1) >> 5, endC1Y = (sc.Y1 - 1) >> 5;
+        bool timing = UpdatePhaseStats.Enabled;
 
-        while (buf.HCount > 0) {
-            int u = HpPopL2(buf.Heap, ref buf.HCount, out int du);
-            if (distStamp[u] != gen || dist[u] < du) continue; // 懒删除：过期堆项
+        var graph = RentL2Graph();
+        long t1 = timing ? Stopwatch.GetTimestamp() : 0;
+        bool[] needs = SelectL2Rows(sc, sc, graph, _oldL1Scratch, startC1X, startC1Y, endC1X, endC1Y);
+        if (timing) Interlocked.Add(ref UpdatePhaseStats.L2SelectTicks, Stopwatch.GetTimestamp() - t1);
 
-            int ui = sc.L1NodeToGlobal[u] & 127;
-            var ut = graph.Tables[u];
-            int uFlatBase = graph.FlatBase[u];
+        int dirtyRows = 0;
+        for (int i = 0; i < kSc; i++) if (needs[i]) dirtyRows++;
 
-            // cluster内部边（精确Dist距离）
-            for (int uj = 0; uj < ut.K; uj++) {
-                if (uj == ui) continue;
-                ushort w = ut.Dist[ui * ut.K + uj];
-                if (w != 0xFFFF)
-                    RelaxL2(dist, distStamp, parentFlat, ref buf.Heap, ref buf.HCount, gen, uFlatBase + uj, du + w, u);
-            }
-
-            // 跨界边：角落入口的两条边逐条走，偏移按边现算
-            for (int sb = 0; sb < 4; sb++) {
-                int partner = graph.Partners[u * 4 + sb];
-                if (partner >= 0)
-                    RelaxL2(dist, distStamp, parentFlat, ref buf.Heap, ref buf.HCount, gen, partner, du + 1, u);
-            }
+        if (timing)
+        {
+            Interlocked.Increment(ref UpdatePhaseStats.L2IntraCalls);
+            Interlocked.Increment(ref UpdatePhaseStats.L2LayoutKept);
+            Interlocked.Add(ref UpdatePhaseStats.L2ScKSum, kSc);
+            Interlocked.Add(ref UpdatePhaseStats.L2RowsRebuilt, dirtyRows);
+            Interlocked.Add(ref UpdatePhaseStats.L2RowsReused, kSc - dirtyRows);
+            if (dirtyRows > 0) { Interlocked.Increment(ref UpdatePhaseStats.L2NeedsEval); Interlocked.Add(ref UpdatePhaseStats.L2NeedsRows, dirtyRows); }
         }
 
-        int rowOffset = i * totalL1;
-        for (int flat = 0; flat < totalL1; flat++) {
-            if (distStamp[flat] == gen) {
-                sc.L2ToL1Dist[rowOffset + flat] = (ushort)Math.Min(0xFFFE, dist[flat]);
-                sc.L2ToL1Parent[rowOffset + flat] = parentFlat[flat];
+        if (dirtyRows > 0)
+        {
+            long graphStart = timing ? Stopwatch.GetTimestamp() : 0;
+            BuildL2LocalGraph(sc, L1Tables, startC1X, startC1Y, endC1X, endC1Y, graph);
+            if (timing) Interlocked.Add(ref UpdatePhaseStats.L2GraphTicks, Stopwatch.GetTimestamp() - graphStart);
+
+            long t2 = timing ? Stopwatch.GetTimestamp() : 0;
+            int[] dirtyList = ArrayPool<int>.Shared.Rent(dirtyRows);
+            try
+            {
+                int dc = 0;
+                for (int i = 0; i < kSc; i++) if (needs[i]) dirtyList[dc++] = i;
+
+                PrepareL2Repair(sc, sc, graph, _oldL1Scratch, startC1X, startC1Y, endC1X, endC1Y, sameIndices: true);
+                bool useBuckets = dirtyRows >= 64 && totalL1 >= 512 && L2EdgesFitBuckets(graph, totalL1);
+                RunL2Rows(sc, graph, parallelInner, null, dirtyList, dirtyRows, useBuckets);
+                if (timing) Interlocked.Add(ref UpdatePhaseStats.L2RowTicks, Stopwatch.GetTimestamp() - t2);
+
+                long t3 = timing ? Stopwatch.GetTimestamp() : 0;
+                if (!TryPatchL2CsrInPlace(sc, dirtyList, dirtyRows, out graphChanged))
+                    topoChanged = RebuildL2CsrInPlace(sc, out compDirty);
+                if (timing) Interlocked.Add(ref UpdatePhaseStats.L2CsrTicks, Stopwatch.GetTimestamp() - t3);
             }
-        }
-
-    }
-
-    private static void CollectL2AdjRow(L2SuperClusterTable sc, int i,
-        List<short> targets, List<ushort> weights) {
-        int rowOffset = i * sc.TotalL1Nodes;
-        for (int j = 0; j < sc.K; j++) {
-            if (i == j) continue;
-            int targetFlat = sc.L2EntToFlatL1[j];
-            ushort d = sc.L2ToL1Dist[rowOffset + targetFlat];
-            if (d != 0xFFFF) {
-                targets.Add((short)j);
-                weights.Add(d);
+            finally
+            {
+                ArrayPool<int>.Shared.Return(dirtyList);
             }
         }
+
+        ReturnL2Graph(graph);
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void RelaxL2(int[] dist, int[] distStamp, short[] parentFlat, ref long[] heap, ref int hCount,
-        int gen, int v, int nd, int pFlat) {
-        if (distStamp[v] == gen && dist[v] <= nd) return;
-        dist[v] = nd;
-        distStamp[v] = gen;
-        parentFlat[v] = (short)pFlat;
-        if (hCount == heap.Length) Array.Resize(ref heap, heap.Length * 2); // 惰性删除下堆项上界为松弛成功次数，兜底扩容
-        HpPushL2(heap, ref hCount, v, nd);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void HpPushL2(long[] heap, ref int hCount, int id, int dist) {
-        int i = hCount++;
-        long val = ((long)dist << 32) | (uint)id;
-        while (i > 0) {
-            int p = (i - 1) >> 1;
-            if (heap[p] <= val) break;
-            heap[i] = heap[p];
-            i = p;
+    /// <summary>
+    /// 权重-only 更新：若 dirty 行的可达目标集合与顺序都没变，只改 AdjWeight，
+    /// 避免对整个 K² 邻接矩阵做两遍扫描。拓扑一旦变化就返回 false，由调用方全量重建。
+    /// </summary>
+    private static bool TryPatchL2CsrInPlace(L2SuperClusterTable sc, int[] dirtyList, int nDirty, out bool graphChanged)
+    {
+        graphChanged = true;
+        int k = sc.K;
+        int combinedWeights = 0;
+        var entToFlat = sc.L2EntToFlatL1;
+        for (int di = 0; di < nDirty; di++)
+        {
+            int i = dirtyList[di];
+            int start = sc.AdjOffset[i], end = sc.AdjOffset[i + 1];
+            int cursor = start;
+            for (int j = 0; j < k; j++)
+            {
+                if (j == i) continue;
+                int d = sc.ReadDistance(entToFlat[j] * k + i);
+                if (d == L2SuperClusterTable.Unreachable) continue;
+                if (cursor >= end || sc.ReadAdjacencyTarget(cursor) != j) return false;
+                combinedWeights |= d;
+                cursor++;
+            }
+            if (cursor != end) return false;
         }
 
-        heap[i] = val;
+        if (combinedWeights > L2SuperClusterTable.MaxPackedAdjWeight)
+            sc.PromoteAdjacency();
+
+        graphChanged = false;
+        for (int di = 0; di < nDirty; di++)
+        {
+            int i = dirtyList[di];
+            int cursor = sc.AdjOffset[i];
+            for (int j = 0; j < k; j++)
+            {
+                if (j == i) continue;
+                int d = sc.ReadDistance(entToFlat[j] * k + i);
+                if (d == L2SuperClusterTable.Unreachable) continue;
+                sc.ReadAdjacencyEdge(cursor, out _, out int before);
+                if (before != d)
+                {
+                    graphChanged = true;
+                    sc.WriteAdjacencyEdge(cursor, j, d);
+                }
+                cursor++;
+            }
+        }
+        return true;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int HpPopL2(long[] heap, ref int hCount, out int dist) {
-        long topVal = heap[0];
-        int topId = (int)(topVal & 0xFFFFFFFF);
-        dist = (int)(topVal >> 32);
-        int n = --hCount;
-        if (n == 0) return topId;
-
-        long val = heap[n];
-        int i = 0;
-        while (true) {
-            int l = (i << 1) + 1;
-            if (l >= n) break;
-            int r = l + 1;
-            int best = (r < n && heap[r] < heap[l]) ? r : l;
-            if (heap[best] >= val) break;
-            heap[i] = heap[best];
-            i = best;
+    /// <summary>
+    /// 就地重建 CSR（复用数组），返回拓扑（目标集合/偏移）是否变化。
+    /// compDirty 只在“删边，或新增边连接了两个不同旧连通分量”时为 true；
+    /// 仅在同一旧分量内加边时，CompId 仍然有效，可跳过全局并查集重建。
+    /// </summary>
+    private static bool RebuildL2CsrInPlace(L2SuperClusterTable sc, out bool compDirty)
+    {
+        compDirty = false;
+        int kSc = sc.K;
+        var entToFlat = sc.L2EntToFlatL1;
+        if (sc.AdjOffset.Length <= kSc)
+        {
+            BuildL2Csr(sc);
+            compDirty = true;
+            return true;
         }
 
-        heap[i] = val;
-        return topId;
+        const int Words = (L2SuperClusterTable.MaxK + 63) >> 6;
+        Span<int> newOffsets = stackalloc int[L2SuperClusterTable.MaxK + 1];
+        Span<ulong> oldBits = stackalloc ulong[Words];
+        Span<ulong> newBits = stackalloc ulong[Words];
+
+        int totalEdges = 0, combinedWeights = 0;
+        bool topoChanged = false;
+        for (int i = 0; i < kSc; i++)
+        {
+            newOffsets[i] = totalEdges;
+            oldBits.Clear();
+            newBits.Clear();
+            for (int idx = sc.AdjOffset[i]; idx < sc.AdjOffset[i + 1]; idx++)
+            {
+                int t = sc.ReadAdjacencyTarget(idx);
+                oldBits[t >> 6] |= 1UL << (t & 63);
+            }
+
+            bool rowChanged = false;
+            for (int j = 0; j < kSc; j++)
+            {
+                if (i == j) continue;
+                int d = sc.ReadDistance(entToFlat[j] * kSc + i);
+                if (d == L2SuperClusterTable.Unreachable) continue;
+                totalEdges++;
+                combinedWeights |= d;
+                newBits[j >> 6] |= 1UL << (j & 63);
+                if ((oldBits[j >> 6] & (1UL << (j & 63))) == 0)
+                {
+                    rowChanged = true;
+                    if (sc.CompId[i] != sc.CompId[j]) compDirty = true;
+                }
+            }
+            for (int w = 0; w < Words; w++)
+            {
+                if ((oldBits[w] & ~newBits[w]) != 0)
+                {
+                    rowChanged = true;
+                    compDirty = true; // 删边可能拆分分量，保守重建
+                }
+            }
+            if (rowChanged) topoChanged = true;
+            if (sc.AdjOffset[i] != newOffsets[i]) topoChanged = true;
+        }
+        newOffsets[kSc] = totalEdges;
+        if (sc.AdjOffset[kSc] != totalEdges) topoChanged = true;
+
+        sc.EnsureAdjacencyCapacity(totalEdges, combinedWeights > L2SuperClusterTable.MaxPackedAdjWeight);
+        newOffsets[..(kSc + 1)].CopyTo(sc.AdjOffset);
+        FillL2Csr(sc);
+        return topoChanged;
     }
 
-    private void BuildL2AbstractComponents(L2SuperClusterTable[] snap) {
-        int total = Nc2 * 512;
-        int[] parent = new int[total];
-        int[] rootComp = new int[total];
-        for (int i = 0; i < total; i++) parent[i] = i;
+    private static void BuildL2Csr(L2SuperClusterTable sc)
+    {
+        int k = sc.K;
+        sc.EnsureAdjacencyCapacity(0);
+        var offsets = sc.AdjOffset.AsSpan(0, k + 1);
+        offsets.Clear();
+        var compact = sc.CompactDistances;
+        var wide = sc.L2ToL1DistT;
+        int combinedWeights = 0;
+        // Distance columns are contiguous by destination. Prefix sums restore CSR
+        // rows without changing the ascending destination order in each row.
+        for (int j = 0; j < k; j++)
+        {
+            int start = sc.L2EntToFlatL1[j] * k;
+            if (compact.Length != 0)
+            {
+                for (int i = 0; i < k; i++)
+                    if (i != j && compact[start + i] != ushort.MaxValue)
+                        offsets[i + 1]++;
+            }
+            else
+            {
+                for (int i = 0; i < k; i++)
+                {
+                    if (i == j) continue;
+                    int distance = wide[start + i];
+                    if (distance == L2SuperClusterTable.Unreachable) continue;
+                    offsets[i + 1]++;
+                    combinedWeights |= distance;
+                }
+            }
+        }
+        for (int i = 1; i <= k; i++) offsets[i] += offsets[i - 1];
+        sc.EnsureAdjacencyCapacity(offsets[k], combinedWeights > L2SuperClusterTable.MaxPackedAdjWeight);
+        FillL2Csr(sc);
+    }
 
-        for (int c = 0; c < Nc2; c++) {
+    private static void FillL2Csr(L2SuperClusterTable sc)
+    {
+        int k = sc.K;
+        Span<int> cursors = stackalloc int[k];
+        sc.AdjOffset.AsSpan(0, k).CopyTo(cursors);
+        var compact = sc.CompactDistances;
+        var wide = sc.L2ToL1DistT;
+        var packed = sc.PackedAdjacency;
+        var targets = sc.AdjTarget;
+        var weights = sc.AdjWeight;
+        bool compactDistances = compact.Length != 0;
+        int infinity = compactDistances ? ushort.MaxValue : L2SuperClusterTable.Unreachable;
+        const int RowBlock = 16;
+        for (int first = 0; first < k; first += RowBlock)
+        {
+            int last = Math.Min(first + RowBlock, k);
+            for (int j = 0; j < k; j++)
+            {
+                int start = sc.L2EntToFlatL1[j] * k;
+                for (int i = first; i < last; i++)
+                {
+                    if (i == j) continue;
+                    int distance = compactDistances ? compact[start + i] : wide[start + i];
+                    if (distance == infinity) continue;
+                    int edge = cursors[i]++;
+                    if (packed.Length != 0)
+                        packed[edge] = ((uint)distance << L2SuperClusterTable.AdjTargetBits) | (uint)j;
+                    else
+                    {
+                        targets[edge] = (short)j;
+                        weights[edge] = distance;
+                    }
+                }
+            }
+        }
+    }
+
+    private static void RecomputeLocalGroup(L2SuperClusterTable sc)
+    {
+        if (sc.LocalGroup.Length < sc.K) sc.LocalGroup = new ushort[sc.K];
+        Array.Clear(sc.LocalGroup, 0, sc.K);
+        LabelL2LocalGroups(sc);
+    }
+
+    // LocalGroup starts at zero for unlabelled entries.
+    private static void LabelL2LocalGroups(L2SuperClusterTable sc)
+    {
+        int k = sc.K;
+        var entToFlat = sc.L2EntToFlatL1;
+        for (int i = 0; i < k; i++)
+        {
+            if (sc.LocalGroup[i] != 0) continue;
+            ushort rep = (ushort)(i + 1);
+            sc.LocalGroup[i] = rep;
+            for (int j = i + 1; j < k; j++)
+                if (sc.ReadDistance(entToFlat[j] * k + i) != L2SuperClusterTable.Unreachable)
+                    sc.LocalGroup[j] = rep;
+        }
+    }
+
+    private void BuildL2AbstractComponents(L2SuperClusterTable[] snap)
+    {
+        int[] parent = _ufParent;
+        int[] rootComp = _ufRootComp;
+
+        for (int c = 0; c < Nc2; c++)
+        {
             var t = snap[c];
-            for (int i = 0; i < t.K; i++) {
+            int cBase = c << 9;
+            for (int i = 0; i < t.K; i++)
+            {
+                int node = cBase | i;
+                parent[node] = node;
+                rootComp[node] = 0;
+            }
+        }
+
+        for (int c = 0; c < Nc2; c++)
+        {
+            var t = snap[c];
+            int cBase = c << 9;
+            for (int i = 0; i < t.K; i++)
+            {
                 int rep = t.LocalGroup[i] - 1;
-                if (rep != i) Union(parent, (c << 9) | i, (c << 9) | rep);
+                if (rep != i)
+                    Union(parent, cBase | i, cBase | rep);
 
                 int mask = t.Sides[i];
-                for (int sb = 0; sb < 4; sb++) {
+                for (int sb = 0; sb < 4; sb++)
+                {
                     if ((mask & (1 << sb)) == 0) continue;
                     int nc = NeighborCid2(c, (Side)sb);
                     if (nc < 0) continue;
                     int off = (sb & 1) == 0 ? t.Gx[i] - t.X0 : t.Gy[i] - t.Y0;
                     int match = snap[nc].Slot[((sb + 2) & 3) * 128 + off];
-                    if (match >= 0) Union(parent, (c << 9) | i, (nc << 9) | match);
+                    if (match >= 0)
+                        Union(parent, cBase | i, (nc << 9) | match);
                 }
             }
         }
 
         int nextId = 1;
-        for (int c = 0; c < Nc2; c++) {
+        for (int c = 0; c < Nc2; c++)
+        {
             var t = snap[c];
-            for (int i = 0; i < t.K; i++) {
-                int root = Find(parent, (c << 9) | i);
-                if (rootComp[root] == 0) rootComp[root] = nextId++;
+            int cBase = c << 9;
+            for (int i = 0; i < t.K; i++)
+            {
+                int root = Find(parent, cBase | i);
+                if (rootComp[root] == 0)
+                    rootComp[root] = nextId++;
                 t.CompId[i] = rootComp[root];
             }
         }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int Find(int[] parent, int x) {
-        while (parent[x] != x) {
+    private static int Find(int[] parent, int x)
+    {
+        while (parent[x] != x)
+        {
             parent[x] = parent[parent[x]];
             x = parent[x];
         }
@@ -867,80 +1170,86 @@ public sealed class HpaStar2Level {
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Union(int[] parent, int a, int b) {
+    private static void Union(int[] parent, int a, int b)
+    {
         a = Find(parent, a);
         b = Find(parent, b);
         if (a != b) parent[b] = a;
     }
 
-    // ==================== 增量障碍物更新 ====================
-    // 传播半径严格有界：L1 簇的入口扫描只读本簇四边各 2 行（本侧+界外一行），
-    // L2 超簇表只依赖内部 L1 表的入口集合/Sides/Dist（不依赖流场），
-    // 因此单格变更通常只需重建 1 个簇；再用"重建结果与旧表逐字节比较"短路掉
-    // 查询可见状态未变的情形，L2/CompId 只在抽象拓扑真正变化时才重算。
-    //
-    // 线程约束：SetCell/SetRegion 到 ApplyUpdates 完成的整个区间必须与查询互斥。
-    // Walk、障碍位图和抽象表会分阶段更新，期间混读会导致路径不连续。QueryContext 无需重建——表全部经
-    // L1Tables/L2Tables 实时索引，换表即生效。
+    public void SetCell(int x, int y, bool walkable) =>
+        SetCellCost(x, y, walkable ? (byte)1 : (byte)0);
 
-    /// <summary>修改单格可行走性。只写 Walk 与脏位，O(1)；可连续调用任意多次后一次 ApplyUpdates 冲刷</summary>
-    public void SetCell(int x, int y, bool walkable) {
-        byte v = walkable ? (byte)1 : (byte)0;
+    public void SetCellCost(int x, int y, byte cost)
+    {
         int pos = y * W + x;
-        if (Walk[pos] == v) return;
-        Walk[pos] = v;
-        SetBlockedBit(x, y, !walkable);
+        if (cost > 31) throw new ArgumentOutOfRangeException(nameof(cost));
+        byte before = Walk[pos];
+        if (before == cost) return;
+        RecordOriginalCosts(x, y);
+        if (_costCountsValid) { _costCounts[before]--; _costCounts[cost]++; }
+        Walk[pos] = cost;
+        if (cost != 1) _l2ComplexMap = true;
+        SetBlockedBit(x, y, cost != 1);
         MarkCellDirty(x, y);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void SetBlockedBit(int x, int y, bool blocked) {
+    private void SetBlockedBit(int x, int y, bool notUnitClear)
+    {
         int ri = y * _rowWords + (x >> 6);
         int ci = x * _colWords + (y >> 6);
         ulong rx = 1UL << (x & 63), cy = 1UL << (y & 63);
-        if (blocked) {
+        if (notUnitClear)
+        {
             _blockedRows[ri] |= rx;
             _blockedCols[ci] |= cy;
         }
-        else {
+        else
+        {
             _blockedRows[ri] &= ~rx;
             _blockedCols[ci] &= ~cy;
         }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool IsClear(ulong[] bits, int offset, int a, int b) {
+    private static bool IsClear(ulong[] bits, int offset, int a, int b)
+    {
         int lo = Math.Min(a, b), hi = Math.Max(a, b);
         int first = lo >> 6, last = hi >> 6;
+        ref ulong baseRef = ref Unsafe.Add(ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(bits), offset);
         ulong firstMask = ulong.MaxValue << (lo & 63);
         if (first == last)
-            return (bits[offset + first] & firstMask & (ulong.MaxValue >> (63 - (hi & 63)))) == 0;
-        if ((bits[offset + first] & firstMask) != 0) return false;
+            return (Unsafe.Add(ref baseRef, first) & firstMask & (ulong.MaxValue >> (63 - (hi & 63)))) == 0;
+        if ((Unsafe.Add(ref baseRef, first) & firstMask) != 0)
+            return false;
         for (int i = first + 1; i < last; i++)
-            if (bits[offset + i] != 0) return false;
-        return (bits[offset + last] & (ulong.MaxValue >> (63 - (hi & 63)))) == 0;
+            if (Unsafe.Add(ref baseRef, i) != 0)
+                return false;
+        return (Unsafe.Add(ref baseRef, last) & (ulong.MaxValue >> (63 - (hi & 63)))) == 0;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal bool IsRowClear(int y, int x0, int x1) =>
-        IsClear(_blockedRows, y * _rowWords, x0, x1);
+    internal bool IsRowClear(int y, int x0, int x1) => IsClear(_blockedRows, y * _rowWords, x0, x1);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal bool IsColumnClear(int x, int y0, int y1) =>
-        IsClear(_blockedCols, x * _colWords, y0, y1);
+    internal bool IsColumnClear(int x, int y0, int y1) => IsClear(_blockedCols, x * _colWords, y0, y1);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal int DirectLOrder(int sx, int sy, int gx, int gy) {
-        if (!UsesUnitWeights) return 0;
+    internal int DirectLOrder(int sx, int sy, int gx, int gy)
+    {
         if (IsRowClear(sy, sx, gx) && IsColumnClear(gx, sy, gy)) return 1;
         if (IsColumnClear(sx, sy, gy) && IsRowClear(gy, sx, gx)) return 2;
         return 0;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void MarkCellDirty(int x, int y) {
-        MarkL1Dirty(Cid1Of(x, y));
-        // 入口扫描会读界外一行/列：格子贴簇边时，跨过该边的相邻簇也受影响（对角簇不读此格，无需标记）
+    private void MarkCellDirty(int x, int y)
+    {
+        int cid = Cid1Of(x, y);
+        if (_dirtyL1[cid] == 0) { _dirtyL1[cid] = 1; _dirtyL1List.Add(cid); }
+        if ((x & 31) == 0 || (x & 31) == 31 || (y & 31) == 0 || (y & 31) == 31)
+            _dirtyL1[Cid1Of(x, y)] = 2;
         if ((x & (Cs1 - 1)) == 0 && x > 0) MarkL1Dirty(Cid1Of(x - 1, y));
         if ((x & (Cs1 - 1)) == Cs1 - 1 && x + 1 < W) MarkL1Dirty(Cid1Of(x + 1, y));
         if ((y & (Cs1 - 1)) == 0 && y > 0) MarkL1Dirty(Cid1Of(x, y - 1));
@@ -948,199 +1257,352 @@ public sealed class HpaStar2Level {
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void MarkL1Dirty(int c) {
-        if (_dirtyL1[c] != 0) return;
-        _dirtyL1[c] = 1;
+    private void MarkL1Dirty(int c)
+    {
+        if (_dirtyL1[c] != 0) { _dirtyL1[c] = 2; return; }
+        _dirtyL1[c] = 2;
         _dirtyL1List.Add(c);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void MarkL2Dirty(int c) {
+    private void MarkL2Dirty(int c)
+    {
         if (_dirtyL2[c] != 0) return;
         _dirtyL2[c] = 1;
         _dirtyL2List.Add(c);
     }
 
-    /// <summary>修改矩形区域 [x0,x1)×[y0,y1) 的可行走性。只写 Walk 与脏位，需 ApplyUpdates 冲刷后生效</summary>
-    public void SetRegion(int x0, int y0, int x1, int y1, bool walkable) {
+    public void SetRegion(int x0, int y0, int x1, int y1, bool walkable) =>
+        SetRegionCost(x0, y0, x1, y1, walkable ? (byte)1 : (byte)0);
+
+    public void SetRegionCost(int x0, int y0, int x1, int y1, byte cost)
+    {
         x0 = Math.Max(0, x0);
         y0 = Math.Max(0, y0);
         x1 = Math.Min(W, x1);
         y1 = Math.Min(H, y1);
+        if (cost > 31) throw new ArgumentOutOfRangeException(nameof(cost));
         if (x0 >= x1 || y0 >= y1) return;
-        byte v = walkable ? (byte)1 : (byte)0;
-        for (int y = y0; y < y1; y++) {
+        if (cost != 1) _l2ComplexMap = true;
+
+        bool notUnit = cost != 1;
+        for (int y = y0; y < y1; y++)
+        {
             int row = y * W;
-            for (int x = x0; x < x1; x++) {
+            for (int x = x0; x < x1; x++)
+            {
                 int pos = row + x;
-                if (Walk[pos] == v) continue;
-                Walk[pos] = v;
-                SetBlockedBit(x, y, !walkable);
+                byte before = Walk[pos];
+                if (before == cost) continue;
+                RecordOriginalCosts(x, y);
+                if (_costCountsValid) { _costCounts[before]--; _costCounts[cost]++; }
+                Walk[pos] = cost;
+                SetBlockedBit(x, y, notUnit);
                 MarkCellDirty(x, y);
             }
         }
     }
 
-    /// <summary>
-    /// 冲刷所有未生效的修改：重建脏 L1 簇 → 结构比较短路 → 重建受影响 L2 超簇 →
-    /// 重写边界配对切片 → 必要时重算 CompId。返回 (重建L1簇数, 结构变化簇数, 重建L2超簇数)。
-    /// </summary>
-    public (int l1Rebuilt, int l1Changed, int l2Rebuilt) ApplyUpdates() {
-        if (L1Tables is null) throw new InvalidOperationException("Build() 之后才能 ApplyUpdates()");
+    public (int l1Rebuilt, int l1Changed, int l2Rebuilt) ApplyUpdates()
+    {
+        if (L1Tables is null)
+            throw new InvalidOperationException("Build()之后才能 ApplyUpdates()");
 
+        // Reconstruct dirty clusters from net changes, including cells edited back to their original cost.
+        foreach (int cid in _dirtyL1List) { _dirtyL1[cid] = 0; _l1ChangedCellCount[cid] = 0; }
+        _dirtyL1List.Clear();
+        foreach (int cid in _editedClusters)
+        {
+            var (x0, y0, x1, y1) = ClusterBounds1(cid);
+            byte[] original = _originalCosts[cid]!;
+            int local = 0;
+            for (int y = y0; y < y1; y++)
+                for (int x = x0; x < x1; x++, local++)
+                    if (Walk[y * W + x] != original[local])
+                    {
+                        _l1ChangedCellCount[cid]++;
+                        MarkCellDirty(x, y);
+                    }
+            _originalRecorded[cid] = false;
+        }
+        _editedClusters.Clear();
+        RefreshCostRange();
         int dirtyCount = _dirtyL1List.Count;
         if (dirtyCount == 0) return (0, 0, 0);
+        foreach (int cid in _dirtyL1List) L1DistanceRevision[cid]++;
+        _retiredL1.Clear();
 
         bool timing = UpdatePhaseStats.Enabled;
         long ts = timing ? Stopwatch.GetTimestamp() : 0;
+        long l1Start = ts;
 
-        // 1. 重建脏 L1 簇（BuildL1Entrances/BuildL1FlowField 是无共享状态的纯函数，可直接复用）
-        var newTables = new L1ClusterTable[dirtyCount];
-        if (dirtyCount > 8) {
-            Parallel.For(0, dirtyCount, i => {
-                int c = _dirtyL1List[i];
-                var t = BuildL1Entrances(c);
-                BuildL1FlowField(t);
-                newTables[i] = t;
-            });
+        if (_updateL1Tables.Length < dirtyCount) _updateL1Tables = new L1ClusterTable[(dirtyCount + 7) & ~7];
+        var newTables = _updateL1Tables;
+        for (int i = 0; i < dirtyCount; i++)
+            newTables[i] = RentL1Table();
+        if (dirtyCount > 8)
+        {
+            Parallel.For(0, dirtyCount, i => PrepareUpdatedL1(_dirtyL1List[i], newTables[i]));
         }
-        else {
-            for (int i = 0; i < dirtyCount; i++) {
-                int c = _dirtyL1List[i];
-                var t = BuildL1Entrances(c);
-                BuildL1FlowField(t);
-                newTables[i] = t;
-            }
+        else
+        {
+            for (int i = 0; i < dirtyCount; i++)
+                PrepareUpdatedL1(_dirtyL1List[i], newTables[i]);
+        }
+        if (timing)
+        {
+            long t1 = Stopwatch.GetTimestamp();
+            UpdatePhaseStats.L1EntTicks += t1 - ts;
+            ts = t1;
         }
 
-        // 2. 流场和结构都未变则丢弃新表；仅流场变化则不传导到 L2。
-        //    结构变化时由 L2 表比较决定是否重算全局连通分量。
-        var oldL1 = (L1ClusterTable[])L1Tables.Clone();
+        BuildL1FlowFields(newTables, dirtyCount);
+
+        if (timing)
+        {
+            long t2 = Stopwatch.GetTimestamp();
+            UpdatePhaseStats.L1FlowTicks += t2 - ts;
+            ts = t2;
+        }
+
+        long tCmp0 = timing ? Stopwatch.GetTimestamp() : 0;
         int changed = 0;
-        for (int i = 0; i < dirtyCount; i++) {
+        for (int i = 0; i < dirtyCount; i++)
+        {
             int c = _dirtyL1List[i];
             _dirtyL1[c] = 0;
             var t = newTables[i];
             var old = L1Tables[c];
             bool sameStructure = L1StructEqual(t, old);
-            if (sameStructure && t.NibbleFlowField.AsSpan().SequenceEqual(old.NibbleFlowField))
+            if (sameStructure &&
+                t.NibbleSpan.SequenceEqual(old.NibbleSpan) &&
+                t.LocalCostSpan.SequenceEqual(old.LocalCostSpan))
+            {
+                ReturnL1Table(t);
                 continue;
-
+            }
             L1Tables[c] = t;
-            if (!sameStructure) {
-                // 仅精确结构（含 Dist 数值）变化才传导到 L2；流场-only 变化由换表直接生效
+            _retiredL1.Add(old);
+            if (!sameStructure)
+            {
                 changed++;
                 int cx = c % Ncx1, cy = c / Ncx1;
-                MarkL2Dirty(Cid2Of(cx * Cs1, cy * Cs1));
+                MarkL2Dirty(Cid2Of(cx << 5, cy << 5));
             }
         }
-        _dirtyL1List.Clear();
 
-        if (timing) {
-            UpdatePhaseStats.L1Ticks += Stopwatch.GetTimestamp() - ts;
+        if (timing)
+        {
+            UpdatePhaseStats.L1CmpTicks += Stopwatch.GetTimestamp() - tCmp0;
+            UpdatePhaseStats.L1Ticks += Stopwatch.GetTimestamp() - l1Start;
             ts = Stopwatch.GetTimestamp();
         }
 
         int l2Rebuilt = 0;
-        if (changed > 0) {
-            // 3. 重建受影响 L2 超簇（只读 L1Tables，天然支持局部重算），重建后再比较：
-            //    距离扰动常传导不到 L2 层（变化的簇不含 L2 入口、最短路径未变）→ 整体丢弃；
-            //    入口集合未变 → 边界配对不变，跳过切片重写；
-            //    边存在性未变（权重变不算）→ CompId L2 不重算。
+        if (changed > 0)
+        {
             bool compDirtyL2 = false;
-            var fastDirty = new bool[Nc2];
-
+            if (_updateFastDirty.Length < Nc2) _updateFastDirty = new bool[Nc2];
+            Array.Clear(_updateFastDirty, 0, Nc2);
+            var fastDirty = _updateFastDirty;
             int l2Dirty = _dirtyL2List.Count;
 
-            // BuildL2SuperCluster 只读 L1Tables + 自有局部状态，脏超簇多（区域/批量更新）时并行；
-            // 脏超簇少（单格更新）时外层并行用不上，改为内层并行（parallelInner: true）
-            var newScs = new L2SuperClusterTable[l2Dirty];
-            if (l2Dirty > 4) {
-                Parallel.For(0, l2Dirty, i => {
-                    int c2 = _dirtyL2List[i];
-                    newScs[i] = BuildL2SuperCluster(c2, oldSc: L2Tables[c2], oldL1: oldL1);
-                });
+            // 分区：布局未变 → 就地更新（多数情况，免分配/免拷贝/免全表填充）；布局变化 → 全量重建+比较交换
+            if (_updateInPlace.Length < l2Dirty)
+            {
+                _updateInPlace = new bool[l2Dirty];
+                _updateInPlaceTopo = new bool[l2Dirty];
+                _updateInPlaceCompDirty = new bool[l2Dirty];
+                _updateInPlaceGraphChanged = new bool[l2Dirty];
             }
-            else {
-                for (int i = 0; i < l2Dirty; i++) {
-                    int c2 = _dirtyL2List[i];
-                    newScs[i] = BuildL2SuperCluster(c2, parallelInner: true,
-                        oldSc: L2Tables[c2], oldL1: oldL1);
+            Array.Clear(_updateInPlace, 0, l2Dirty);
+            Array.Clear(_updateInPlaceTopo, 0, l2Dirty);
+            Array.Clear(_updateInPlaceCompDirty, 0, l2Dirty);
+            Array.Clear(_updateInPlaceGraphChanged, 0, l2Dirty);
+            if (_updateNewScs.Length < l2Dirty) _updateNewScs = new L2SuperClusterTable?[l2Dirty];
+            Array.Clear(_updateNewScs, 0, l2Dirty);
+            var inPlace = _updateInPlace;
+            var inPlaceTopo = _updateInPlaceTopo;
+            var inPlaceCompDirty = _updateInPlaceCompDirty;
+            var inPlaceGraphChanged = _updateInPlaceGraphChanged;
+            var newScs = _updateNewScs;
+            int inPlaceCount = 0, rebuildCount = 0;
+            for (int i = 0; i < l2Dirty; i++)
+            {
+                int c2 = _dirtyL2List[i];
+                if (L2LayoutMatchesOld(L2Tables[c2]))
+                {
+                    inPlace[i] = true;
+                    inPlaceCount++;
+                }
+                else
+                {
+                    rebuildCount++;
                 }
             }
 
-            for (int i = 0; i < l2Dirty; i++) {
+            if (inPlaceCount > 0)
+            {
+                if (inPlaceCount > 4)
+                {
+                    Parallel.For(0, l2Dirty, i =>
+                    {
+                        if (!inPlace[i]) return;
+                        UpdateL2InPlace(L2Tables[_dirtyL2List[i]], parallelInner: false,
+                            out inPlaceTopo[i], out inPlaceCompDirty[i], out inPlaceGraphChanged[i]);
+                    });
+                }
+                else
+                {
+                    for (int i = 0; i < l2Dirty; i++)
+                    {
+                        if (!inPlace[i]) continue;
+                        UpdateL2InPlace(L2Tables[_dirtyL2List[i]], parallelInner: true,
+                            out inPlaceTopo[i], out inPlaceCompDirty[i], out inPlaceGraphChanged[i]);
+                    }
+                }
+            }
+
+            void Publish(int i)
+            {
                 int c2 = _dirtyL2List[i];
-                var nsc = newScs[i];
                 _dirtyL2[c2] = 0;
                 l2Rebuilt++;
+
+                if (inPlace[i])
+                {
+                    if (inPlaceGraphChanged[i] || !L2BoundaryCostsUnchanged(L2Tables[c2]))
+                        _lowerBoundGraph?.Invalidate(c2);
+                    if (inPlaceTopo[i])
+                    {
+                        if (inPlaceCompDirty[i]) compDirtyL2 = true;
+                        RecomputeLocalGroup(L2Tables[c2]);
+                    }
+                    return;
+                }
+
+                var nsc = newScs[i]!;
+                newScs[i] = null;
                 var oldSc = L2Tables[c2];
-                if (L2FullyEqual(nsc, oldSc)) continue;
+                if (!L2TopoEqual(nsc, oldSc) ||
+                    !nsc.AdjacencyEqual(oldSc) ||
+                    !L2BoundaryCostsUnchanged(oldSc))
+                    _lowerBoundGraph?.Invalidate(c2);
+                long tc0 = timing ? Stopwatch.GetTimestamp() : 0;
+                bool fullyEqual = L2FullyEqual(nsc, oldSc);
+                if (timing) UpdatePhaseStats.L2CmpTicks += Stopwatch.GetTimestamp() - tc0;
+                if (fullyEqual)
+                {
+                    ReturnL2Table(nsc);
+                    return;
+                }
                 if (!L2EntranceSetEqual(nsc, oldSc)) fastDirty[c2] = true;
-                if (L2TopoEqual(nsc, oldSc))
-                    nsc.CompId = oldSc.CompId; // 边存在性未变 ⇒ 标号沿用
-                else
-                    compDirtyL2 = true;
+                if (L2TopoEqual(nsc, oldSc)) oldSc.CompId.AsSpan().CopyTo(nsc.CompId);
+                else compDirtyL2 = true;
                 L2Tables[c2] = nsc;
+                ReturnL2Table(oldSc);
             }
+
+            for (int i = 0; i < l2Dirty; i++) if (inPlace[i]) Publish(i);
+            // Publish bounded waves so old large tables can be reused by the next wave.
+            const int RebuildWave = 8;
+            for (int first = 0; first < l2Dirty; first += RebuildWave)
+            {
+                int last = Math.Min(l2Dirty, first + RebuildWave), work = 0;
+                for (int i = first; i < last; i++) if (!inPlace[i]) work++;
+                if (work > 4)
+                    Parallel.For(first, last, i =>
+                    {
+                        if (inPlace[i]) return;
+                        int c2 = _dirtyL2List[i];
+                        newScs[i] = BuildL2SuperCluster(c2, oldSc: L2Tables[c2], oldL1: _oldL1Scratch);
+                    });
+                else
+                    for (int i = first; i < last; i++)
+                    {
+                        if (inPlace[i]) continue;
+                        int c2 = _dirtyL2List[i];
+                        newScs[i] = BuildL2SuperCluster(c2, parallelInner: true, oldSc: L2Tables[c2], oldL1: _oldL1Scratch);
+                    }
+                for (int i = first; i < last; i++) if (!inPlace[i]) Publish(i);
+            }
+            // 释放本轮对新建表的额外引用（已交换进 L2Tables 的仍存活）
+            Array.Clear(newScs, 0, l2Dirty);
             _dirtyL2List.Clear();
 
-            if (timing) {
+            if (timing)
+            {
                 UpdatePhaseStats.L2Ticks += Stopwatch.GetTimestamp() - ts;
                 ts = Stopwatch.GetTimestamp();
             }
 
-            // 4. 重写边界配对切片：入口集合变化的超簇 ∪ 其 4 邻居（配对双向，
-            //    邻居可能持有指向本簇旧索引的悬空配对）
-            var sliceDone = new bool[Nc2];
-            for (int c2 = 0; c2 < Nc2; c2++) {
+            if (_updateSliceDone.Length < Nc2) _updateSliceDone = new bool[Nc2];
+            Array.Clear(_updateSliceDone, 0, Nc2);
+            var sliceDone = _updateSliceDone;
+            for (int c2 = 0; c2 < Nc2; c2++)
+            {
                 if (!fastDirty[c2]) continue;
-                if (!sliceDone[c2]) {
+                if (!sliceDone[c2])
+                {
                     BuildFastLookupsFor(c2);
                     sliceDone[c2] = true;
                 }
-
-                for (int sb = 0; sb < 4; sb++) {
+                for (int sb = 0; sb < 4; sb++)
+                {
                     int nc = NeighborCid2(c2, (Side)sb);
-                    if (nc >= 0 && !sliceDone[nc]) {
+                    if (nc >= 0 && !sliceDone[nc])
+                    {
                         BuildFastLookupsFor(nc);
                         sliceDone[nc] = true;
                     }
                 }
             }
 
-            // 5. 连通模式真正变化的层才重算连通分量（抽象图 BFS）
-            if (timing) {
+            if (timing)
+            {
                 UpdatePhaseStats.FastLookupTicks += Stopwatch.GetTimestamp() - ts;
                 ts = Stopwatch.GetTimestamp();
             }
 
-            if (compDirtyL2) {
+            if (compDirtyL2)
+            {
                 BuildL2AbstractComponents(L2Tables);
                 if (timing) UpdatePhaseStats.CompL2Runs++;
             }
 
-            if (timing) UpdatePhaseStats.CompTicks += Stopwatch.GetTimestamp() - ts;
+            if (timing)
+                UpdatePhaseStats.CompTicks += Stopwatch.GetTimestamp() - ts;
         }
 
+        // 仅按本次脏簇索引增量同步 _oldL1Scratch，省去全图 Nc1 引用拷贝
+        for (int i = 0; i < dirtyCount; i++)
+        {
+            int c = _dirtyL1List[i];
+            _oldL1Scratch[c] = L1Tables[c];
+        }
+
+        // 被替换的旧表现在已不再被任何引用使用，回池复用其大数组
+        for (int i = 0; i < _retiredL1.Count; i++) ReturnL1Table(_retiredL1[i]);
+        _retiredL1.Clear();
+        Array.Clear(newTables, 0, dirtyCount);
+        _dirtyL1List.Clear();
+
+        if (EnableLowerBoundHeuristic) _lowerBoundGraph?.Ensure(this);
         MapVersion++;
+        NavigationRevision++;
         return (dirtyCount, changed, l2Rebuilt);
     }
 
-    // L2/CompId 相关的结构子集：入口集合、边掩码与簇内精确距离。流场不在其列——
-    // L2 表与 L2ToL1Dist/Parent 全部由 Dist + 跨界边推导，流场仅查询期经 L1 表实时读取。
     private static bool L1StructEqual(L1ClusterTable a, L1ClusterTable b) =>
         a.K == b.K &&
-        a.Gx.AsSpan().SequenceEqual(b.Gx) &&
-        a.Gy.AsSpan().SequenceEqual(b.Gy) &&
-        a.Sides.AsSpan().SequenceEqual(b.Sides) &&
-        a.Dist.AsSpan().SequenceEqual(b.Dist);
+        a.Gx.AsSpan(0, a.K).SequenceEqual(b.Gx.AsSpan(0, b.K)) &&
+        a.Gy.AsSpan(0, a.K).SequenceEqual(b.Gy.AsSpan(0, b.K)) &&
+        a.Sides.AsSpan(0, a.K).SequenceEqual(b.Sides.AsSpan(0, b.K)) &&
+        a.DistSpan.SequenceEqual(b.DistSpan);
 
-    // L2 全量比较：任何查询可见字段不同都不算等（CompId 除外——由顶层按 topo 标志统一处理）
     private static bool L2FullyEqual(L2SuperClusterTable a, L2SuperClusterTable b) =>
         L2TopoEqual(a, b) &&
-        a.Offs.AsSpan().SequenceEqual(b.Offs) &&
-        a.AdjWeight.AsSpan().SequenceEqual(b.AdjWeight) &&
+        a.AdjacencyEqual(b) &&
         a.TotalL1Nodes == b.TotalL1Nodes &&
         a.L1Offsets.AsSpan().SequenceEqual(b.L1Offsets) &&
         a.L1Cid.AsSpan().SequenceEqual(b.L1Cid) &&
@@ -1148,19 +1610,17 @@ public sealed class HpaStar2Level {
         a.Slot.AsSpan().SequenceEqual(b.Slot) &&
         a.L1NodeToGlobal.AsSpan().SequenceEqual(b.L1NodeToGlobal) &&
         a.L2EntToFlatL1.AsSpan().SequenceEqual(b.L2EntToFlatL1) &&
-        a.L2ToL1DistT.AsSpan().SequenceEqual(b.L2ToL1DistT) &&
-        a.L2ToL1Parent.AsSpan().SequenceEqual(b.L2ToL1Parent);
+        a.DistancesEqual(b) &&
+        a.ParentSpan.SequenceEqual(b.ParentSpan);
 
-    // 边界配对相关：入口集合与边掩码（Slot 由二者经确定性规则推导）
     private static bool L2EntranceSetEqual(L2SuperClusterTable a, L2SuperClusterTable b) =>
         a.K == b.K &&
         a.Gx.AsSpan().SequenceEqual(b.Gx) &&
         a.Gy.AsSpan().SequenceEqual(b.Gy) &&
         a.Sides.AsSpan().SequenceEqual(b.Sides);
 
-    // CompId L2 相关：入口集合 + 邻接边存在性（AdjWeight 数值变化不影响连通性）
     private static bool L2TopoEqual(L2SuperClusterTable a, L2SuperClusterTable b) =>
         L2EntranceSetEqual(a, b) &&
-        a.AdjOffset.AsSpan().SequenceEqual(b.AdjOffset) &&
-        a.AdjTarget.AsSpan().SequenceEqual(b.AdjTarget);
+        a.AdjOffset.AsSpan(0, a.K + 1).SequenceEqual(b.AdjOffset.AsSpan(0, b.K + 1)) &&
+        a.AdjacencyTargetsEqual(b);
 }
