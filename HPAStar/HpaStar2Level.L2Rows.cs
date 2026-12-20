@@ -17,6 +17,9 @@ public sealed partial class HpaStar2Level
         public bool[] RepairInvalid = Array.Empty<bool>();
         public int[] Output = Array.Empty<int>();
         public readonly int[] OutputRows = new int[16];
+        public int[] Input = Array.Empty<int>();
+        public readonly int[] InputRows = new int[16];
+        public readonly int[] InputOffsets = new int[16];
         public L2BucketQueue? Buckets;
         public int HCount;
         /// <summary>行代际：池化复用时保证每个行计算的标记唯一（不依赖行号）。</summary>
@@ -47,6 +50,15 @@ public sealed partial class HpaStar2Level
     private void RunL2Rows(L2SuperClusterTable sc, L2BuildGraph graph, bool parallel,
         bool[]? needs, int[]? rows, int count, bool useBuckets = false)
     {
+        // Fast path for in-place repair batches on large supercluster matrices (>~192 KiB):
+        // preload old distances via blocked-transpose scan and skip writeback on unchanged rows.
+        if (ReferenceEquals(sc, graph.Previous) && count >= 4 &&
+            sc.K * sc.TotalL1Nodes >= 96 * 1024 && graph.Decreased.Count <= 2 * sc.TotalL1Nodes)
+        {
+            RunL2RowsInPlaceRepair(sc, graph, parallel, needs, rows, count, useBuckets);
+            return;
+        }
+
         // Wide matrices only need staging for large writes. Compact matrices stage
         // anyway to check for overflow, so batch columns when enough rows are available.
         bool compact = sc.CompactDistances.Length != 0;
@@ -90,7 +102,7 @@ public sealed partial class HpaStar2Level
                     .IndexOfAnyInRange((int)ushort.MaxValue, int.MaxValue - 1) >= 0;
                 // A promotion copies completed columns. Serialize publication while repair
                 // workers keep reading their own untouched column.
-                if (parallel && count >= 16)
+                if (parallel && count >= 16 && _parallelExecutor.ConcurrencyLevel > 1)
                     lock (sc) StoreL2DistanceBlock(sc, buffer, written, requiresWide);
                 else
                     StoreL2DistanceBlock(sc, buffer, written, requiresWide);
@@ -98,14 +110,153 @@ public sealed partial class HpaStar2Level
             else
                 StoreL2DistanceBlock(sc, buffer, written, false);
         }
-        if (parallel && count >= 16)
-            Parallel.For(0, blocks, () => RentL2RowBuffers(sc.TotalL1Nodes),
-                (b, _, buffer) => { Run(b, buffer); return buffer; }, ReturnL2RowBuffers);
+        if (parallel && count >= 16 && _parallelExecutor.ConcurrencyLevel > 1)
+            _parallelExecutor.ParallelFor(0, blocks, () => RentL2RowBuffers(sc.TotalL1Nodes),
+                (b, buffer) => { Run(b, buffer); return buffer; }, ReturnL2RowBuffers);
         else
         {
             var buffer = RentL2RowBuffers(sc.TotalL1Nodes);
             try { for (int b = 0; b < blocks; b++) Run(b, buffer); }
             finally { ReturnL2RowBuffers(buffer); }
+        }
+    }
+
+    private void RunL2RowsInPlaceRepair(L2SuperClusterTable sc, L2BuildGraph graph, bool parallel,
+        bool[]? needs, int[]? rows, int count, bool useBuckets)
+    {
+        bool compact = sc.CompactDistances.Length != 0;
+        int block = 16;
+        bool useParallel = parallel && count >= 16 && _parallelExecutor.ConcurrencyLevel > 1;
+        if (useParallel)
+        {
+            int targetBlocks = Math.Min(count, Math.Max(2, Environment.ProcessorCount * 2));
+            block = Math.Min(block, Math.Max(2, (count + targetBlocks - 1) / targetBlocks));
+        }
+        int total = sc.TotalL1Nodes;
+        // Pad power-of-2 row strides to prevent 2K/4K L1d cache-set aliasing during transposed preload.
+        int inputStride = (total & 31) == 0 ? total + 16 : total;
+        int blocks = (count + block - 1) / block;
+        void Run(int b, L2RowBuffers buffer)
+        {
+            int startIdx = b * block;
+            int end = Math.Min(count, startIdx + block), written = 0;
+            if (buffer.Output.Length < block * total)
+                buffer.Output = new int[block * buffer.Dist.Length];
+
+            int preloadCount = 0;
+            for (int index = startIdx; index < end; index++)
+            {
+                int row = rows == null ? index : rows[index];
+                if (needs != null && !needs[row])
+                {
+                    buffer.InputOffsets[index - startIdx] = -1;
+                    continue;
+                }
+                buffer.InputRows[preloadCount] = row;
+                buffer.InputOffsets[index - startIdx] = preloadCount * inputStride;
+                preloadCount++;
+            }
+            if (preloadCount >= 2)
+            {
+                int neededInput = preloadCount * inputStride;
+                if (buffer.Input.Length < neededInput)
+                    buffer.Input = new int[block * (buffer.Dist.Length + 16)];
+                PreloadRepairBlock(sc, total, inputStride, preloadCount, buffer);
+            }
+            else
+                preloadCount = 0;
+
+            for (int index = startIdx; index < end; index++)
+            {
+                int row = rows == null ? index : rows[index];
+                if (needs != null && !needs[row]) continue;
+                int outputOffset = written * total;
+                int inputOffset = preloadCount > 0 ? buffer.InputOffsets[index - startIdx] : -1;
+                if (!TryRepairL2RowCore(sc, graph, row, buffer, outputOffset, inputOffset, out bool unchanged))
+                {
+                    if (UpdatePhaseStats.Enabled) Interlocked.Increment(ref UpdatePhaseStats.L2RepairFallback);
+                    if (useBuckets)
+                        ComputeL2RowCore<BucketL2Distances>(sc, graph, row, buffer, outputOffset);
+                    else
+                        ComputeL2Row(sc, graph, row, buffer, outputOffset);
+                    buffer.OutputRows[written++] = row;
+                }
+                else
+                {
+                    if (UpdatePhaseStats.Enabled) Interlocked.Increment(ref UpdatePhaseStats.L2RowsRepaired);
+                    if (!unchanged) buffer.OutputRows[written++] = row;
+                }
+            }
+            if (written == 0) return;
+            if (compact)
+            {
+                bool requiresWide = buffer.Output.AsSpan(0, written * total)
+                    .IndexOfAnyInRange((int)ushort.MaxValue, int.MaxValue - 1) >= 0;
+                if (useParallel)
+                    lock (sc) StoreL2DistanceBlock(sc, buffer, written, requiresWide);
+                else
+                    StoreL2DistanceBlock(sc, buffer, written, requiresWide);
+            }
+            else
+                StoreL2DistanceBlock(sc, buffer, written, false);
+        }
+        if (useParallel)
+            _parallelExecutor.ParallelFor(0, blocks, () => RentL2RowBuffers(total),
+                (b, buffer) => { Run(b, buffer); return buffer; }, ReturnL2RowBuffers);
+        else
+        {
+            var buffer = RentL2RowBuffers(total);
+            try { for (int b = 0; b < blocks; b++) Run(b, buffer); }
+            finally { ReturnL2RowBuffers(buffer); }
+        }
+    }
+
+    private static void PreloadRepairBlock(
+        L2SuperClusterTable old, int total, int inputStride, int count, L2RowBuffers buffer)
+    {
+        int oldK = old.K;
+        var input = buffer.Input;
+        var inputRows = buffer.InputRows;
+        var oldCompact = Volatile.Read(ref old.CompactDistances);
+        bool contiguous = inputRows[count - 1] - inputRows[0] == count - 1;
+        if (oldCompact.Length != 0)
+        {
+            if (contiguous)
+            {
+                int firstRow = inputRows[0];
+                for (int v = 0, rowBase = firstRow; v < total; v++, rowBase += oldK)
+                    for (int r = 0; r < count; r++)
+                    {
+                        ushort val = oldCompact[rowBase + r];
+                        input[r * inputStride + v] = val == ushort.MaxValue ? int.MaxValue : val;
+                    }
+            }
+            else
+            {
+                for (int v = 0, rowBase = 0; v < total; v++, rowBase += oldK)
+                    for (int r = 0; r < count; r++)
+                    {
+                        ushort val = oldCompact[rowBase + inputRows[r]];
+                        input[r * inputStride + v] = val == ushort.MaxValue ? int.MaxValue : val;
+                    }
+            }
+        }
+        else
+        {
+            var oldWide = old.L2ToL1DistT;
+            if (contiguous)
+            {
+                int firstRow = inputRows[0];
+                for (int v = 0, rowBase = firstRow; v < total; v++, rowBase += oldK)
+                    for (int r = 0; r < count; r++)
+                        input[r * inputStride + v] = oldWide[rowBase + r];
+            }
+            else
+            {
+                for (int v = 0, rowBase = 0; v < total; v++, rowBase += oldK)
+                    for (int r = 0; r < count; r++)
+                        input[r * inputStride + v] = oldWide[rowBase + inputRows[r]];
+            }
         }
     }
 

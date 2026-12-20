@@ -26,7 +26,6 @@ public sealed partial class QueryContext2Level
     internal int LowerBoundComputations => _lowerSearch?.Computations ?? 0;
     internal long LowerVisits => _lowerSearch?.Visits ?? 0;
     internal long LowerEdges => _lowerSearch?.Edges ?? 0;
-    internal long GuideVisits => _lowerSearch?.GuideVisits ?? 0;
 
     private int _absSearchId2, _absSearchId1, _localSearchId;
     private readonly int[] _lParent = new int[Cs1 * Cs1];

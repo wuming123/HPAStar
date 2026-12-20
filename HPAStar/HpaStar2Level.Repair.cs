@@ -144,8 +144,13 @@ public sealed partial class HpaStar2Level
     }
 
     private bool TryRepairL2Row(L2SuperClusterTable sc, L2BuildGraph graph, int row,
-        L2RowBuffers buffer, int outputOffset)
+        L2RowBuffers buffer, int outputOffset) =>
+        TryRepairL2RowCore(sc, graph, row, buffer, outputOffset, -1, out _);
+
+    private bool TryRepairL2RowCore(L2SuperClusterTable sc, L2BuildGraph graph, int row,
+        L2RowBuffers buffer, int outputOffset, int inputOffset, out bool unchanged)
     {
+        unchanged = false;
         var old = graph.Previous;
         if (old == null || graph.Decreased.Count > 2 * sc.TotalL1Nodes) return false;
         bool inPlace = ReferenceEquals(sc, old);
@@ -161,39 +166,46 @@ public sealed partial class HpaStar2Level
         { Array.Clear(buffer.DistStamp); Array.Clear(buffer.HeapStamp); buffer.Gen = 0; }
         int gen = ++buffer.Gen; buffer.HCount = 0;
         var dist = buffer.Dist; var parent = buffer.ParentFlat;
-        buffer.DistStamp.AsSpan(0, total).Fill(gen);
         int tail = 0, added = 0;
         if (inPlace)
         {
             old.L2ToL1Parent.AsSpan(row * total, total).CopyTo(parent);
-            // A concurrent promotion may replace the matrix, but this row is still
-            // unchanged. Read a single backing array for its entire original column.
-            var compact = Volatile.Read(ref old.CompactDistances);
-            if (compact.Length != 0)
+            if (inputOffset >= 0)
             {
-                for (int v = 0, index = row; v < total; v++, index += old.K)
-                {
-                    ushort value = compact[index];
-                    dist[v] = value == ushort.MaxValue ? int.MaxValue : value;
-                }
+                buffer.Input.AsSpan(inputOffset, total).CopyTo(dist);
             }
             else
             {
-                var wide = old.L2ToL1DistT;
-                for (int v = 0, index = row; v < total; v++, index += old.K)
-                    dist[v] = wide[index];
+                // A concurrent promotion may replace the matrix, but this row is still
+                // unchanged. Read a single backing array for its entire original column.
+                var compact = Volatile.Read(ref old.CompactDistances);
+                if (compact.Length != 0)
+                {
+                    for (int v = 0, index = row; v < total; v++, index += old.K)
+                    {
+                        ushort value = compact[index];
+                        dist[v] = value == ushort.MaxValue ? int.MaxValue : value;
+                    }
+                }
+                else
+                {
+                    var wide = old.L2ToL1DistT;
+                    for (int v = 0, index = row; v < total; v++, index += old.K)
+                        dist[v] = wide[index];
+                }
             }
             foreach (int v in graph.RepairTargets)
                 MarkInvalidRepairParent(graph, buffer, root, v, ref tail);
         }
         else
         {
+            int oldParentBase = oldRow * old.TotalL1Nodes;
             for (int v = 0; v < total; v++)
             {
                 int ov = graph.NewToOld[v];
                 if (ov < 0) { buffer.RepairInvalid[v] = true; buffer.RepairQueue[tail++] = v; }
                 dist[v] = ov < 0 ? int.MaxValue : old.ReadDistance(ov * old.K + oldRow);
-                int op = ov < 0 ? -1 : old.L2ToL1Parent[oldRow * old.TotalL1Nodes + ov];
+                int op = ov < 0 ? -1 : old.L2ToL1Parent[oldParentBase + ov];
                 parent[v] = (short)(op < 0 ? op : graph.OldToNew[op]);
             }
             added = tail;
@@ -238,29 +250,33 @@ public sealed partial class HpaStar2Level
         }
         foreach (var edge in graph.Decreased)
             if (dist[edge.u] != int.MaxValue)
-                RelaxL2<StampedL2Distances>(dist, buffer.DistStamp, parent, ref buffer.Heap, buffer.HeapIdx, buffer.HeapStamp,
+                RelaxL2<InitializedL2Distances>(dist, buffer.DistStamp, parent, ref buffer.Heap, buffer.HeapIdx, buffer.HeapStamp,
                     ref buffer.HCount, gen, edge.v, dist[edge.u] + edge.cost, edge.u);
+        if (inPlace && inputOffset >= 0 && tail == 0 && buffer.HCount == 0)
+        {
+            unchanged = true;
+            return true;
+        }
         while (buffer.HCount > 0)
         {
             int u = HpPopL2(buffer.Heap, buffer.HeapIdx, ref buffer.HCount, out int du);
             var t = graph.Tables[u]; int start = graph.FlatBase[u];
             // Repair can start from an interior vertex whose predecessor was never popped;
             // full-row same-cluster expansion pruning must not be applied here.
-            RelaxL2Cluster<StampedL2Distances>(dist, buffer.DistStamp, parent, ref buffer.Heap, buffer.HeapIdx, buffer.HeapStamp,
+            RelaxL2Cluster<InitializedL2Distances>(dist, buffer.DistStamp, parent, ref buffer.Heap, buffer.HeapIdx, buffer.HeapStamp,
                 ref buffer.HCount, gen, u, du, start, t, u - start);
             for (int s = 0; s < 4; s++)
             {
                 int v = graph.Partners[u * 4 + s];
-                if (v >= 0) RelaxL2<StampedL2Distances>(dist, buffer.DistStamp, parent, ref buffer.Heap, buffer.HeapIdx, buffer.HeapStamp,
+                if (v >= 0) RelaxL2<InitializedL2Distances>(dist, buffer.DistStamp, parent, ref buffer.Heap, buffer.HeapIdx, buffer.HeapStamp,
                     ref buffer.HCount, gen, v, du + graph.PartnerCosts[u * 4 + s], u);
             }
         }
-        for (int v = 0; v < total; v++)
-        {
-            if (outputOffset < 0) sc.L2ToL1DistT[v * sc.K + row] = dist[v];
-            else buffer.Output[outputOffset + v] = dist[v];
-            sc.L2ToL1Parent[row * total + v] = parent[v];
-        }
+        if (outputOffset >= 0)
+            dist.AsSpan(0, total).CopyTo(buffer.Output.AsSpan(outputOffset));
+        else
+            for (int v = 0; v < total; v++) sc.L2ToL1DistT[v * sc.K + row] = dist[v];
+        parent.AsSpan(0, total).CopyTo(sc.L2ToL1Parent.AsSpan(row * total));
         return true;
     }
 
@@ -282,7 +298,7 @@ public sealed partial class HpaStar2Level
         if (buffer.Dist[u] == int.MaxValue) return;
         int cost = RepairEdgeCost(graph, u, v);
         if (cost != int.MaxValue)
-            RelaxL2<StampedL2Distances>(buffer.Dist, buffer.DistStamp, buffer.ParentFlat, ref buffer.Heap, buffer.HeapIdx,
+            RelaxL2<InitializedL2Distances>(buffer.Dist, buffer.DistStamp, buffer.ParentFlat, ref buffer.Heap, buffer.HeapIdx,
                 buffer.HeapStamp, ref buffer.HCount, gen, v, buffer.Dist[u] + cost, u);
     }
 }

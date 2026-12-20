@@ -1,16 +1,28 @@
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace HPAStar;
 
 // Per-query-context storage: concurrent readers never share heaps or destination distances.
+// Uses metric-closed dense AVX2 relaxation with same-supercluster pruning, 4-byte packed
+// radix links (key == Distance[id], no separate Key array), and same-bucket decrease-key skip.
 internal sealed class L2LowerBoundSearch
 {
+    [StructLayout(LayoutKind.Sequential, Size = 4)]
+    private struct LinkNode
+    {
+        internal short Next;
+        internal short Prev;
+    }
+
     internal readonly int[] Distance;
+    // -2: settled, -1: unqueued, 0..31: radix bucket index.
     private readonly sbyte[] _bucket;
-    // -1 sentinel and group ids 0..32767 fit signed 16-bit links.
-    private readonly short[] _next, _previous;
-    private readonly int[] _key;
+    private readonly byte[] _isEntry;
+    private readonly LinkNode[] _links;
     private readonly int[] _heads = new int[32];
     private uint _nonempty;
     private int _last;
@@ -21,63 +33,41 @@ internal sealed class L2LowerBoundSearch
     private int _goalEntryCount;
     private int[] _goalEntries = Array.Empty<int>(), _goalDistances = Array.Empty<int>();
     private L2LowerBoundGraph? _graph;
-    private L2LowerBoundSearch? _guideSearch;
-    private L2LowerBoundSearch? _potentialGuide;
-    private int _potentialCap, _potentialShift;
-    private int[] _potentialCache = Array.Empty<int>(), _potentialStamp = Array.Empty<int>();
     private int[] _blockStamp = Array.Empty<int>();
     private int _generation, _groupBits, _groupSize;
-    private int _maximumSettled;
     internal int Computations { get; private set; }
     internal long Visits, Edges;
-    internal long GuideVisits => _guideSearch?.Visits ?? 0;
 
     internal L2LowerBoundSearch(int nodeCount)
     {
         Distance = new int[nodeCount];
         _bucket = new sbyte[nodeCount];
-        _next = new short[nodeCount];
-        _previous = new short[nodeCount];
-        _key = new int[nodeCount];
+        _isEntry = new byte[nodeCount];
+        _links = new LinkNode[nodeCount];
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal int Bound(int group) => _blockStamp[group >> _groupBits] == _generation && _bucket[group] == -2
-        ? Distance[group]
-        : _frontierBound == int.MaxValue ? int.MaxValue
-        : Math.Max(0, _frontierBound - Potential(group));
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private int Potential(int id)
-    {
-        if (_potentialGuide == null) return 0;
-        int group = id >> _potentialShift;
-        EnsurePotentialBlock(id >> _groupBits);
-        return _potentialCache[group];
-    }
-
-    private void EnsurePotentialBlock(int block)
-    {
-        if (_potentialStamp[block] == _generation) return;
-        int first = block << _potentialGuide!._groupBits;
-        if (_potentialGuide._potentialGuide == null && _potentialGuide._blockStamp[block] != _potentialGuide._generation)
-            _potentialCache.AsSpan(first, _potentialGuide._groupSize).Fill(_potentialCap);
-        else
-            for (int i = first; i < first + _potentialGuide._groupSize; i++)
-                _potentialCache[i] = Math.Min(_potentialCap, _potentialGuide.Bound(i));
-        _potentialStamp[block] = _generation;
-    }
+    internal int Bound(int group) =>
+        Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_blockStamp), group >> _groupBits) == _generation &&
+        Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_bucket), group) == -2
+            ? Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(Distance), group)
+            : _frontierBound;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void EnsureBlock(int id)
     {
         int block = id >> _groupBits;
-        if (_blockStamp[block] == _generation) return;
+        if (Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_blockStamp), block) != _generation)
+            InitBlock(block);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void InitBlock(int block)
+    {
         int first = block << _groupBits;
         Distance.AsSpan(first, _groupSize).Fill(int.MaxValue);
         _bucket.AsSpan(first, _groupSize).Fill(-1);
         _blockStamp[block] = _generation;
-        if (_potentialGuide != null) EnsurePotentialBlock(block);
     }
 
     internal void Prepare(L2LowerBoundGraph graph, InsDataL2 goal, int goalCell, long revision, InsDataL2? start = null)
@@ -96,33 +86,13 @@ internal sealed class L2LowerBoundSearch
             _goalEntryCount = goal.ECount;
             goal.EIdx.AsSpan(0, goal.ECount).CopyTo(_goalEntries);
             goal.Ed.AsSpan(0, goal.ECount).CopyTo(_goalDistances);
-            if (graph.Guide != null && start != null)
-            {
-                var guide = graph.Guide;
-                _guideSearch ??= new L2LowerBoundSearch(guide.NodeCount);
-                // Distances FROM the start form a consistent potential for the
-                // reverse search. All fine groups nest inside exactly one coarse group.
-                _guideSearch._revision = -1;
-                _guideSearch.Prepare(guide, start, goalCell, revision, goal);
-                _potentialGuide = _guideSearch;
-                if (_potentialCache.Length != guide.NodeCount)
-                {
-                    _potentialCache = new int[guide.NodeCount];
-                    _potentialStamp = new int[guide.Blocks.Length];
-                }
-                _potentialShift = guide.GroupShift - graph.GroupShift;
-                _potentialCap = _guideSearch._frontierBound == int.MaxValue
-                    ? _guideSearch._maximumSettled : _guideSearch._frontierBound;
-            }
-            else _potentialGuide = null;
             _groupBits = graph.GroupBits;
             _groupSize = 1 << _groupBits;
             if (_blockStamp.Length != graph.Blocks.Length) _blockStamp = new int[graph.Blocks.Length];
-            if (_generation == int.MaxValue) { Array.Clear(_blockStamp); Array.Clear(_potentialStamp); _generation = 0; }
+            if (_generation == int.MaxValue) { Array.Clear(_blockStamp); _generation = 0; }
             _generation++;
             _count = 0;
             _last = 0; _nonempty = 0; Array.Fill(_heads, -1);
-            _maximumSettled = 0;
             for (int i = 0; i < goal.ECount; i++)
                 Relax(graph.NodeGroup[goal.Cid * 512 + goal.EIdx[i]], goal.Ed[i]);
         }
@@ -153,48 +123,91 @@ internal sealed class L2LowerBoundSearch
         // bound. Settling every remote side of the start cluster wastes work.
         if (start != null) remaining = reached ? 0 : Math.Min(remaining, 1);
         bool advanced = false;
+        bool perf = QueryContext2Level.PerfTicks;
+        int groupBits = _groupBits;
+        int groupMask = graph.GroupMask;
+        int groupSize = _groupSize;
+        var blocks = graph.Blocks;
+        ref int distRef = ref MemoryMarshal.GetArrayDataReference(Distance);
+        ref byte isEntryRef = ref MemoryMarshal.GetArrayDataReference(_isEntry);
+
         while (_count != 0 && (start == null || remaining != 0))
         {
             int u = Pop();
-            if (QueryContext2Level.PerfTicks) Visits++;
+            if (perf) Visits++;
             advanced = true;
-            int clusterIndex = u >> graph.GroupBits;
+            int clusterIndex = u >> groupBits;
+            int local = u & groupMask;
             if (clusterIndex == requestedCluster)
             {
-                int group = u & graph.GroupMask;
-                ulong mask = group < 64 ? requestedLow : requestedHigh;
-                if ((mask & (1UL << (group & 63))) != 0) remaining--;
+                ulong mask = local < 64 ? requestedLow : requestedHigh;
+                if ((mask & (1UL << (local & 63))) != 0) remaining--;
             }
-            int du = Distance[u];
-            _maximumSettled = Math.Max(_maximumSettled, du);
-            var cluster = graph.Blocks[clusterIndex];
-            var block = cluster.Internal;
-            int local = u & graph.GroupMask;
-            int first = block.Offset[local], end = block.Offset[local + 1];
-            if (QueryContext2Level.PerfTicks) Edges += end - first;
-            var packed = block.PackedInternal;
-            if (packed.Length != 0)
+            int du = Unsafe.Add(ref distRef, u);
+            var cluster = blocks[clusterIndex];
+            var internalBlock = cluster.Internal;
+            int groupBase = u - local;
+
+            var dense = internalBlock.DenseInternal;
+            if (dense.Length != 0)
             {
-                int groupBase = u - local;
-                for (int edge = first; edge < end; edge++)
+                // Metric closure inside the supercluster guarantees that any node reached
+                // via an internal edge cannot further improve any vertex in this supercluster.
+                if (Unsafe.Add(ref isEntryRef, u) != 0 && internalBlock.HasDenseRow(local))
                 {
-                    uint value = packed[edge];
-                    int target = groupBase | (int)(value & L2LowerBoundGraph.EdgeBlock.InternalTargetMask);
-                    RelaxInitialized(target, du + (int)(value >> L2LowerBoundGraph.EdgeBlock.InternalTargetBits));
+                    if (perf) Edges += groupSize;
+                    RelaxDenseInternal(dense, groupBase, local * groupSize, groupSize, du);
+                }
+            }
+            else if (internalBlock.DenseInternalWide.Length != 0)
+            {
+                if (Unsafe.Add(ref isEntryRef, u) != 0 && internalBlock.HasDenseRow(local))
+                {
+                    if (perf) Edges += groupSize;
+                    RelaxDenseInternalWide(internalBlock.DenseInternalWide, groupBase, local * groupSize, groupSize, du);
                 }
             }
             else
-                for (int edge = first; edge < end; edge++)
-                    RelaxInitialized(block.Target[edge], du + block.Weight[edge]);
-            block = cluster.Boundary;
-            if (QueryContext2Level.PerfTicks) Edges += block.Offset[local + 1] - block.Offset[local];
-            for (int edge = block.Offset[local]; edge < block.Offset[local + 1]; edge++)
-                Relax(block.Target[edge], du + block.Weight[edge]);
+            {
+                // Fallback for manually populated non-closed blocks (unit tests).
+                int first = internalBlock.Offset[local], end = internalBlock.Offset[local + 1];
+                if (perf) Edges += end - first;
+                var packed = internalBlock.PackedInternal;
+                if (packed.Length != 0)
+                {
+                    for (int edge = first; edge < end; edge++)
+                    {
+                        uint value = packed[edge];
+                        int target = groupBase | (int)(value & L2LowerBoundGraph.EdgeBlock.InternalTargetMask);
+                        RelaxInitialized(target, du + (int)(value >> L2LowerBoundGraph.EdgeBlock.InternalTargetBits), 1);
+                    }
+                }
+                else
+                    for (int edge = first; edge < end; edge++)
+                        RelaxInitialized(internalBlock.Target[edge], du + internalBlock.Weight[edge], 1);
+            }
+
+            uint single = Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(cluster.SingleBoundary), local);
+            if (single != 0)
+            {
+                if (single != uint.MaxValue)
+                {
+                    if (perf) Edges++;
+                    Relax((int)(single & 0xFFFF), du + (int)(single >> 16));
+                }
+                else
+                {
+                    var boundary = cluster.Boundary;
+                    int bFirst = boundary.Offset[local], bEnd = boundary.Offset[local + 1];
+                    if (perf) Edges += bEnd - bFirst;
+                    ref ushort bTargets = ref MemoryMarshal.GetArrayDataReference(boundary.Target);
+                    ref int bWeights = ref MemoryMarshal.GetArrayDataReference(boundary.Weight);
+                    for (int edge = bFirst; edge < bEnd; edge++)
+                        Relax(Unsafe.Add(ref bTargets, edge), du + Unsafe.Add(ref bWeights, edge));
+                }
+            }
         }
-        // With consistent potential p, heap keys are d + p. An unsettled node's
-        // bound is max(0, minKey - p[node]); settled nodes retain exact d. This
-        // remains admissible AND consistent, including across the settled frontier.
-        _frontierBound = _count == 0 ? int.MaxValue : PeekKey();
+        _frontierBound = _count == 0 ? int.MaxValue : (_heads[0] >= 0 ? _last : PeekKey());
         _graph = graph;
         _revision = revision;
         _goal = goalCell;
@@ -202,72 +215,201 @@ internal sealed class L2LowerBoundSearch
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void RelaxDenseInternal(ushort[] dense, int groupBase, int rowOffset, int groupSize, int du)
+    {
+        ref ushort wRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(dense), rowOffset);
+        ref int dRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(Distance), groupBase);
+        if (Avx2.IsSupported && groupSize >= Vector256<int>.Count)
+        {
+            var vDu = Vector256.Create(du);
+            var vInf = Vector256.Create((int)ushort.MaxValue);
+            ref byte isEntryBase = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_isEntry), groupBase);
+            ref sbyte bucketBase = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_bucket), groupBase);
+            int last = _last;
+
+            for (int j = 0; j < groupSize; j += 8)
+            {
+                var w = Avx2.ConvertToVector256Int32(Vector128.LoadUnsafe(ref wRef, (nuint)j));
+                var valid = Vector256.LessThan(w, vInf);
+                var cand = w + vDu;
+                var old = Vector256.LoadUnsafe(ref dRef, (nuint)j);
+                var improved = valid & Vector256.LessThan(cand, old);
+                uint mask = Vector256.ExtractMostSignificantBits(improved);
+                if (mask == 0) continue;
+
+                Vector256.StoreUnsafe(Vector256.ConditionalSelect(improved, cand, old), ref dRef, (nuint)j);
+                while (mask != 0)
+                {
+                    int lane = BitOperations.TrailingZeroCount(mask);
+                    mask &= mask - 1;
+                    int targetLocal = j + lane;
+                    int nd = du + Unsafe.Add(ref wRef, targetLocal);
+                    Unsafe.Add(ref isEntryBase, targetLocal) = 0;
+                    System.Diagnostics.Debug.Assert(nd >= last);
+                    int newBucket = 32 - BitOperations.LeadingZeroCount((uint)(nd ^ last));
+                    int oldBucket = Unsafe.Add(ref bucketBase, targetLocal);
+                    System.Diagnostics.Debug.Assert(oldBucket != -2);
+                    if (newBucket != oldBucket)
+                    {
+                        int id = groupBase | targetLocal;
+                        if (oldBucket >= 0) Unlink(id, oldBucket);
+                        else _count++;
+                        Link(id, newBucket);
+                    }
+                }
+            }
+        }
+        else
+        {
+            for (int j = 0; j < groupSize; j++)
+            {
+                ushort w = Unsafe.Add(ref wRef, j);
+                if (w != ushort.MaxValue)
+                    RelaxInitialized(groupBase | j, du + w, 0);
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void RelaxDenseInternalWide(int[] dense, int groupBase, int rowOffset, int groupSize, int du)
+    {
+        ref int wRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(dense), rowOffset);
+        ref int dRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(Distance), groupBase);
+        if (Vector256.IsHardwareAccelerated && groupSize >= Vector256<int>.Count)
+        {
+            var vDu = Vector256.Create(du);
+            var vInf = Vector256.Create(int.MaxValue);
+            for (int j = 0; j < groupSize; j += 8)
+            {
+                var w = Vector256.LoadUnsafe(ref wRef, (nuint)j);
+                var valid = Vector256.LessThan(w, vInf);
+                var cand = (w & valid) + vDu;
+                var old = Vector256.LoadUnsafe(ref dRef, (nuint)j);
+                uint mask = Vector256.ExtractMostSignificantBits(valid & Vector256.LessThan(cand, old));
+                while (mask != 0)
+                {
+                    int lane = BitOperations.TrailingZeroCount(mask);
+                    mask &= mask - 1;
+                    int targetLocal = j + lane;
+                    RelaxInitialized(groupBase | targetLocal, du + Unsafe.Add(ref wRef, targetLocal), 0);
+                }
+            }
+        }
+        else
+        {
+            for (int j = 0; j < groupSize; j++)
+            {
+                int w = Unsafe.Add(ref wRef, j);
+                if (w != int.MaxValue)
+                    RelaxInitialized(groupBase | j, du + w, 0);
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void Relax(int id, int distance)
     {
         EnsureBlock(id);
-        RelaxInitialized(id, distance);
+        RelaxInitialized(id, distance, 1);
     }
 
-    // Internal CSR targets share the popped node's already initialized block.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void RelaxInitialized(int id, int distance)
+    private void RelaxInitialized(int id, int distance, byte isEntry)
     {
-        if (distance >= Distance[id]) return;
-        Distance[id] = distance;
-        int bucket = _bucket[id];
-        System.Diagnostics.Debug.Assert(bucket != -2);
-        if (bucket >= 0) Unlink(id, bucket);
-        else _count++;
-        int key = distance + (_potentialGuide == null ? 0 : _potentialCache[id >> _potentialShift]);
-        System.Diagnostics.Debug.Assert(key >= _last);
-        _key[id] = key;
-        Link(id, 32 - BitOperations.LeadingZeroCount((uint)(key ^ _last)));
+        ref int distSlot = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(Distance), id);
+        if (distance >= distSlot) return;
+        distSlot = distance;
+        Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_isEntry), id) = isEntry;
+        System.Diagnostics.Debug.Assert(distance >= _last);
+        int newBucket = 32 - BitOperations.LeadingZeroCount((uint)(distance ^ _last));
+        int oldBucket = Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_bucket), id);
+        System.Diagnostics.Debug.Assert(oldBucket != -2);
+        if (newBucket != oldBucket)
+        {
+            if (oldBucket >= 0) Unlink(id, oldBucket);
+            else _count++;
+            Link(id, newBucket);
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void Link(int id, int bucket)
     {
-        int head = _heads[bucket];
-        _previous[id] = -1; _next[id] = (short)head;
-        if (head >= 0) _previous[head] = (short)id;
-        _heads[bucket] = id; _bucket[id] = (sbyte)bucket;
+        ref LinkNode linksRef = ref MemoryMarshal.GetArrayDataReference(_links);
+        ref int headSlot = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_heads), bucket);
+        int head = headSlot;
+        ref LinkNode node = ref Unsafe.Add(ref linksRef, id);
+        node.Prev = -1;
+        node.Next = (short)head;
+        if (head >= 0) Unsafe.Add(ref linksRef, head).Prev = (short)id;
+        headSlot = id;
+        Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_bucket), id) = (sbyte)bucket;
         _nonempty |= 1u << bucket;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void Unlink(int id, int bucket)
     {
-        int previous = _previous[id], next = _next[id];
-        if (previous < 0) _heads[bucket] = next;
-        else _next[previous] = (short)next;
-        if (next >= 0) _previous[next] = (short)previous;
-        if (_heads[bucket] < 0) _nonempty &= ~(1u << bucket);
+        ref LinkNode linksRef = ref MemoryMarshal.GetArrayDataReference(_links);
+        ref LinkNode node = ref Unsafe.Add(ref linksRef, id);
+        int previous = node.Prev, next = node.Next;
+        if (previous < 0)
+        {
+            Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_heads), bucket) = next;
+            if (next < 0) _nonempty &= ~(1u << bucket);
+        }
+        else Unsafe.Add(ref linksRef, previous).Next = (short)next;
+        if (next >= 0) Unsafe.Add(ref linksRef, next).Prev = (short)previous;
     }
 
-    // Consistent potentials make keys monotone. An indexed radix queue needs
-    // neither duplicate entries nor logarithmic sift operations on each decrease.
     private int PeekKey()
     {
-        if (_heads[0] >= 0) return _last;
+        ref int headsRef = ref MemoryMarshal.GetArrayDataReference(_heads);
+        if (headsRef >= 0) return _last;
         int bucket = BitOperations.TrailingZeroCount(_nonempty);
-        int head = _heads[bucket], minimum = int.MaxValue;
-        for (int id = head; id >= 0; id = _next[id]) minimum = Math.Min(minimum, _key[id]);
+        ref int bucketHead = ref Unsafe.Add(ref headsRef, bucket);
+        int head = bucketHead, minimum = int.MaxValue;
+        ref LinkNode linksRef = ref MemoryMarshal.GetArrayDataReference(_links);
+        ref int distRef = ref MemoryMarshal.GetArrayDataReference(Distance);
+        for (int id = head; id >= 0;)
+        {
+            int d = Unsafe.Add(ref distRef, id);
+            if (d < minimum) minimum = d;
+            id = Unsafe.Add(ref linksRef, id).Next;
+        }
         _last = minimum;
-        _heads[bucket] = -1; _nonempty &= ~(1u << bucket);
+        bucketHead = -1; _nonempty &= ~(1u << bucket);
+        ref sbyte bucketRef = ref MemoryMarshal.GetArrayDataReference(_bucket);
         while (head >= 0)
         {
-            int next = _next[head];
-            Link(head, 32 - BitOperations.LeadingZeroCount((uint)(_key[head] ^ _last)));
+            ref LinkNode n = ref Unsafe.Add(ref linksRef, head);
+            int next = n.Next;
+            int dst = 32 - BitOperations.LeadingZeroCount((uint)(Unsafe.Add(ref distRef, head) ^ minimum));
+            ref int dstHeadSlot = ref Unsafe.Add(ref headsRef, dst);
+            int dstHead = dstHeadSlot;
+            n.Prev = -1;
+            n.Next = (short)dstHead;
+            if (dstHead >= 0) Unsafe.Add(ref linksRef, dstHead).Prev = (short)head;
+            dstHeadSlot = head;
+            Unsafe.Add(ref bucketRef, head) = (sbyte)dst;
+            _nonempty |= 1u << dst;
             head = next;
         }
-        return _last;
+        return minimum;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private int Pop()
     {
-        PeekKey();
         int id = _heads[0];
-        Unlink(id, 0); _bucket[id] = -2; _count--;
+        if (id < 0)
+        {
+            PeekKey();
+            id = _heads[0];
+        }
+        Unlink(id, 0);
+        Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_bucket), id) = -2;
+        _count--;
         return id;
     }
 }

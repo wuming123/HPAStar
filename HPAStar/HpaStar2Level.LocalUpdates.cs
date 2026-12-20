@@ -40,13 +40,16 @@ public sealed partial class HpaStar2Level
             old.UniformCost != ctx.T.UniformCost) return;
         Span<int> changed = stackalloc int[8];
         int n = 0;
+        bool hasDecrease = false, hasBlocked = false;
         for (int c = 0; c < area; c++)
         {
             byte before = old.LocalCosts[c], after = ctx.LocalWalk[c];
             if (before == after) continue;
-            if (before == 0 || after <= before) return;
+            if (n == 8) return;
             int x = c % ctx.Bw, y = c / ctx.Bw;
             if (x == 0 || x == ctx.Bw - 1 || y == 0 || y == ctx.Bh - 1) return;
+            if (before == 0 || (after != 0 && after < before)) hasDecrease = true;
+            else if (after == 0) hasBlocked = true;
             changed[n++] = c;
         }
         int reused = 0;
@@ -54,19 +57,46 @@ public sealed partial class HpaStar2Level
         {
             int row = e * area;
             bool affected = false;
-            for (int i = 0; i < n; i++)
+            if (hasDecrease)
             {
-                int c = changed[i];
-                if (ReadFlowNibble(old.NibbleFlowField, row + c - 1) == (int)Dir.Right + 1 ||
-                    ReadFlowNibble(old.NibbleFlowField, row + c + 1) == (int)Dir.Left + 1 ||
-                    ReadFlowNibble(old.NibbleFlowField, row + c - ctx.Bw) == (int)Dir.Down + 1 ||
-                    ReadFlowNibble(old.NibbleFlowField, row + c + ctx.Bw) == (int)Dir.Up + 1)
-                { affected = true; break; }
+                // When any cell decreased in cost or opened from a wall, a flow row is unchanged
+                // if every changed cell and its 4 neighbors were unreachable from this entrance.
+                for (int i = 0; i < n; i++)
+                {
+                    int c = changed[i];
+                    if (ReadFlowNibble(old.NibbleFlowField, row + c) != 0 ||
+                        ReadFlowNibble(old.NibbleFlowField, row + c - 1) != 0 ||
+                        ReadFlowNibble(old.NibbleFlowField, row + c + 1) != 0 ||
+                        ReadFlowNibble(old.NibbleFlowField, row + c - ctx.Bw) != 0 ||
+                        ReadFlowNibble(old.NibbleFlowField, row + c + ctx.Bw) != 0)
+                    { affected = true; break; }
+                }
+            }
+            else
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    int c = changed[i];
+                    if (ReadFlowNibble(old.NibbleFlowField, row + c - 1) == (int)Dir.Right + 1 ||
+                        ReadFlowNibble(old.NibbleFlowField, row + c + 1) == (int)Dir.Left + 1 ||
+                        ReadFlowNibble(old.NibbleFlowField, row + c - ctx.Bw) == (int)Dir.Down + 1 ||
+                        ReadFlowNibble(old.NibbleFlowField, row + c + ctx.Bw) == (int)Dir.Up + 1)
+                    { affected = true; break; }
+                }
             }
             if (affected) continue;
             ctx.ReuseRows[e] = true;
             reused++;
             old.NibbleFlowField.AsSpan(row >> 1, area >> 1).CopyTo(ctx.T.NibbleFlowField.AsSpan(row >> 1));
+            if (hasBlocked && !hasDecrease)
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    int c = changed[i];
+                    if (ctx.LocalWalk[c] == 0)
+                        WriteNibble(ctx.T.NibbleFlowField, row + c, 0);
+                }
+            }
             old.Dist.AsSpan(e * old.K, old.K).CopyTo(ctx.T.Dist.AsSpan(e * ctx.K));
         }
         if (UpdatePhaseStats.Enabled) Interlocked.Add(ref UpdatePhaseStats.L1RowsReused, reused);

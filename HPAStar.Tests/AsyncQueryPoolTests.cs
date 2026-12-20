@@ -59,6 +59,17 @@ internal static class AsyncQueryPoolTests
         await ExpectAsync<ArgumentOutOfRangeException>(pool.FindPathAsync(-1, 0, 0, 0).AsTask());
         Require((await pool.FindPathAsync(32, 32, 32, 32)).Found == (map[32 * width + 32] != 0),
             "Pool could not process a request after rejecting invalid coordinates");
+
+        // Verify FindPathPooledAsync (ArrayPool-backed zero-alloc path delivery) and goal affinity.
+        var pooledPending = queries.Select(q => pool.FindPathPooledAsync(q.Sx, q.Sy, q.Gx, q.Gy).AsTask()).ToArray();
+        PooledPathQueryResult[] pooledResults = await Task.WhenAll(pooledPending);
+        for (int i = 0; i < pooledResults.Length; i++)
+        {
+            using var res = pooledResults[i];
+            Require(res.Found == expected[i].Found, "Pooled-buffer reachability differs");
+            Require(res.Span.SequenceEqual(expected[i].Path), "Pooled-buffer path differs");
+        }
+        await ExpectAsync<ArgumentOutOfRangeException>(pool.FindPathPooledAsync(0, -1, 0, 0).AsTask());
     }
 
     private static async Task CheckExclusiveEditsAsync()

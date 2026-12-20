@@ -95,7 +95,7 @@ public sealed partial class HpaStar2Level
         }
 
         if (serCtxs.Count == 1) RunFlowSerial(serCtxs[0]);
-        else if (serCtxs.Count > 1) Parallel.For(0, serCtxs.Count, i => RunFlowSerial(serCtxs[i]));
+        else if (serCtxs.Count > 1) _parallelExecutor.ParallelFor(0, serCtxs.Count, i => RunFlowSerial(serCtxs[i]));
 
         int total = 0;
         foreach (var c in parCtxs)
@@ -114,7 +114,7 @@ public sealed partial class HpaStar2Level
                 for (int e = 0; e < parCtxs[i].K; e++)
                     if (!parCtxs[i].ReuseRows[e]) { itemCtx[cur] = i; itemE[cur] = e; cur++; }
 
-            int chunk = Math.Max(1, total / (Environment.ProcessorCount * 8));
+            int chunk = Math.Max(1, total / (Math.Max(1, _parallelExecutor.ConcurrencyLevel) * 8));
             int chunks = (total + chunk - 1) / chunk;
             if (chunks <= 1 || total < 8)   // 极小批量下单簇并行的启动开销不划算
             {
@@ -122,7 +122,7 @@ public sealed partial class HpaStar2Level
             }
             else
             {
-                Parallel.For(0, chunks, ci =>
+                _parallelExecutor.ParallelFor(0, chunks, ci =>
                 {
                     int s = ci * chunk, eEnd = Math.Min(total, s + chunk);
                     for (int i = s; i < eEnd; i++) RunFlowRow(parCtxs[itemCtx[i]], itemE[i]);
@@ -134,7 +134,7 @@ public sealed partial class HpaStar2Level
         if (n >= 4)
         {
             // 外层已按簇并行，禁止簇内再嵌套 Parallel.For，避免线程池过度订阅
-            Parallel.For(0, n, i => FinalizeFlow(ctxs[i]));
+            _parallelExecutor.ParallelFor(0, n, i => FinalizeFlow(ctxs[i]));
         }
         else
         {

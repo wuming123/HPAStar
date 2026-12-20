@@ -53,10 +53,13 @@ public sealed partial class HpaStar2Level
     internal static int LowerBoundGroupShift = 2;
     internal L2LowerBoundGraph GetLowerBoundGraph()
     {
+        var graph = Volatile.Read(ref _lowerBoundGraph);
+        if (graph != null && graph.GroupShift == LowerBoundGroupShift && !graph.IsDirty)
+            return graph;
         lock (_lowerBoundLock)
         {
             if (_lowerBoundGraph == null || _lowerBoundGraph.GroupShift != LowerBoundGroupShift)
-                _lowerBoundGraph = new L2LowerBoundGraph(Nc2, LowerBoundGroupShift);
+                Volatile.Write(ref _lowerBoundGraph, new L2LowerBoundGraph(Nc2, LowerBoundGroupShift));
             _lowerBoundGraph.Ensure(this);
             return _lowerBoundGraph;
         }
@@ -93,9 +96,17 @@ public sealed partial class HpaStar2Level
     private readonly ulong[] _blockedRows, _blockedCols;
     private readonly int _rowWords, _colWords;
 
-    // 复用并查集与旧 L1 引用快照，消除增量更新时的 GC 分配与全量拷贝
-    private readonly int[] _ufParent;
-    private readonly int[] _ufRootComp;
+    // 复用并查集与紧凑超簇边界摘要，消除全图散落表扫描与 GC 分配
+    private int[] _ufParent;
+    private int[] _ufRootComp;
+    private readonly int[] _ufFirstGroup;
+    private readonly ushort[] _l2GroupCount;
+    private readonly ulong[] _l2BorderMaskLo;
+    private readonly ulong[] _l2BorderMaskHi;
+    private readonly ushort[] _l2BorderGroup;
+    private readonly bool[] _l2CompValid;
+    private readonly int[] _l2SingleComp;
+    private readonly int[]?[] _l2MultiComp;
     private readonly L1ClusterTable[] _oldL1Scratch;
 
     // L1 表大数组（Dist/NibbleFlowField）按容量复用：构建先写入 scratch 表，
@@ -177,15 +188,26 @@ public sealed partial class HpaStar2Level
     public int MapVersion { get; private set; }
     public int DroppedBoundaryEdges { get; private set; }
 
+    private IHpaParallelExecutor _parallelExecutor;
+
+    /// <summary>Parallel execution backend used by Build and ApplyUpdates. Supplied by the caller.</summary>
+    public IHpaParallelExecutor ParallelExecutor
+    {
+        get => _parallelExecutor;
+        set => _parallelExecutor = value ?? throw new ArgumentNullException(nameof(value));
+    }
+
     public HpaStar2Level(byte[] walk, int w, int h, int entranceSpacing = 0,
-        EntranceCoverOptions? coverOptions = null)
-        : this(walk, w, h, PathStorageOptions.Default, entranceSpacing, coverOptions) { }
+        EntranceCoverOptions? coverOptions = null, IHpaParallelExecutor? parallelExecutor = null)
+        : this(walk, w, h, PathStorageOptions.Default, entranceSpacing, coverOptions, parallelExecutor) { }
 
     public HpaStar2Level(byte[] walk, int w, int h, PathStorageOptions storageOptions,
-        int entranceSpacing = 0, EntranceCoverOptions? coverOptions = null)
+        int entranceSpacing = 0, EntranceCoverOptions? coverOptions = null,
+        IHpaParallelExecutor? parallelExecutor = null)
     {
         StorageOptions = storageOptions ?? throw new ArgumentNullException(nameof(storageOptions));
         CoverOptions = coverOptions ?? new EntranceCoverOptions();
+        _parallelExecutor = parallelExecutor ?? TaskSchedulerHpaParallelExecutor.Default;
         Walk = walk;
         W = w;
         H = h;
@@ -211,14 +233,23 @@ public sealed partial class HpaStar2Level
         _blockedRows = new ulong[H * _rowWords];
         _blockedCols = new ulong[W * _colWords];
 
-        _ufParent = new int[Nc2 * 512];
-        _ufRootComp = new int[Nc2 * 512];
+        int initialUf = Math.Max(256, Nc2 * 4);
+        _ufParent = new int[initialUf];
+        _ufRootComp = new int[initialUf];
+        _ufFirstGroup = new int[Nc2];
+        _l2GroupCount = new ushort[Nc2];
+        _l2BorderMaskLo = new ulong[Nc2 * 4];
+        _l2BorderMaskHi = new ulong[Nc2 * 4];
+        _l2BorderGroup = new ushort[Nc2 * 512];
+        _l2CompValid = new bool[Nc2];
+        _l2SingleComp = new int[Nc2];
+        _l2MultiComp = new int[]?[Nc2];
         _oldL1Scratch = new L1ClusterTable[Nc1];
     }
 
     public QueryContext2Level CreateContext() => new(this);
 
-    private ReaderWriterLockSlim? _pooledQueryGate;
+    private MapAccessGate? _pooledQueryGate;
 
     /// <summary>Creates an optional asynchronous query pool for this built engine.</summary>
     /// <remarks>
@@ -281,13 +312,13 @@ public sealed partial class HpaStar2Level
         if (bp) { BpBits = Stopwatch.GetTimestamp() - t0; t0 = Stopwatch.GetTimestamp(); }
 
         var l1 = new L1ClusterTable[Nc1];
-        Parallel.For(0, Nc1,
+        _parallelExecutor.ParallelFor(0, Nc1,
             () =>
             {
                 lock (_flowCtxPool)
                     return _flowCtxPool.Count > 0 ? _flowCtxPool.Pop() : new L1FlowCtx();
             },
-            (c, _, ctx) =>
+            (c, ctx) =>
             {
                 l1[c] = BuildL1Entrances(c);
                 BuildFlowDirect(l1[c], ctx);
@@ -304,9 +335,11 @@ public sealed partial class HpaStar2Level
         if (bp) { BpL1 = Stopwatch.GetTimestamp() - t0; t0 = Stopwatch.GetTimestamp(); }
 
         var l2 = new L2SuperClusterTable[Nc2];
-        Parallel.For(0, Nc2, c =>
+        _parallelExecutor.ParallelFor(0, Nc2, c =>
         {
-            l2[c] = BuildL2SuperCluster(c);
+            var sc = BuildL2SuperCluster(c);
+            l2[c] = sc;
+            UpdateL2ComponentSummary(c, sc);
         });
         if (bp) { BpL2 = Stopwatch.GetTimestamp() - t0; t0 = Stopwatch.GetTimestamp(); }
 
@@ -1102,58 +1135,247 @@ public sealed partial class HpaStar2Level
         }
     }
 
-    private void BuildL2AbstractComponents(L2SuperClusterTable[] snap)
+    private void UpdateL2ComponentSummary(int c, L2SuperClusterTable sc)
     {
-        int[] parent = _ufParent;
-        int[] rootComp = _ufRootComp;
-
-        for (int c = 0; c < Nc2; c++)
+        _l2CompValid[c] = false;
+        int k = sc.K;
+        int maskBase = c << 2;
+        int groupBase = c << 9;
+        _l2BorderMaskLo[maskBase] = 0; _l2BorderMaskHi[maskBase] = 0;
+        _l2BorderMaskLo[maskBase + 1] = 0; _l2BorderMaskHi[maskBase + 1] = 0;
+        _l2BorderMaskLo[maskBase + 2] = 0; _l2BorderMaskHi[maskBase + 2] = 0;
+        _l2BorderMaskLo[maskBase + 3] = 0; _l2BorderMaskHi[maskBase + 3] = 0;
+        if (k == 0)
         {
-            var t = snap[c];
-            int cBase = c << 9;
-            for (int i = 0; i < t.K; i++)
-            {
-                int node = cBase | i;
-                parent[node] = node;
-                rootComp[node] = 0;
-            }
+            _l2GroupCount[c] = 0;
+            return;
         }
 
+        // Map each entrance i to its dense 0-based LocalGroup index (ascending order of first appearance).
+        Span<ushort> denseGroup = stackalloc ushort[k];
+        var lg = sc.LocalGroup;
+        ushort gCount = 0;
+        for (int i = 0; i < k; i++)
+        {
+            int rep = lg[i] - 1;
+            denseGroup[i] = rep == i ? gCount++ : denseGroup[rep];
+        }
+        _l2GroupCount[c] = gCount;
+
+        var sides = sc.Sides;
+        var gx = sc.Gx;
+        var gy = sc.Gy;
+        int x0 = sc.X0, y0 = sc.Y0;
+        var borderGroup = _l2BorderGroup;
+        for (int i = 0; i < k; i++)
+        {
+            int mask = sides[i];
+            ushort g = denseGroup[i];
+            if ((mask & (1 << (int)Side.Top)) != 0)
+            {
+                int off = gx[i] - x0;
+                if (off < 64) _l2BorderMaskLo[maskBase + (int)Side.Top] |= 1UL << off;
+                else _l2BorderMaskHi[maskBase + (int)Side.Top] |= 1UL << (off - 64);
+                borderGroup[groupBase + (int)Side.Top * 128 + off] = g;
+            }
+            if ((mask & (1 << (int)Side.Right)) != 0)
+            {
+                int off = gy[i] - y0;
+                if (off < 64) _l2BorderMaskLo[maskBase + (int)Side.Right] |= 1UL << off;
+                else _l2BorderMaskHi[maskBase + (int)Side.Right] |= 1UL << (off - 64);
+                borderGroup[groupBase + (int)Side.Right * 128 + off] = g;
+            }
+            if ((mask & (1 << (int)Side.Bottom)) != 0)
+            {
+                int off = gx[i] - x0;
+                if (off < 64) _l2BorderMaskLo[maskBase + (int)Side.Bottom] |= 1UL << off;
+                else _l2BorderMaskHi[maskBase + (int)Side.Bottom] |= 1UL << (off - 64);
+                borderGroup[groupBase + (int)Side.Bottom * 128 + off] = g;
+            }
+            if ((mask & (1 << (int)Side.Left)) != 0)
+            {
+                int off = gy[i] - y0;
+                if (off < 64) _l2BorderMaskLo[maskBase + (int)Side.Left] |= 1UL << off;
+                else _l2BorderMaskHi[maskBase + (int)Side.Left] |= 1UL << (off - 64);
+                borderGroup[groupBase + (int)Side.Left * 128 + off] = g;
+            }
+        }
+    }
+
+    private void BuildL2AbstractComponents(L2SuperClusterTable[] snap)
+    {
+        int[] firstGroup = _ufFirstGroup;
+        ushort[] groupCounts = _l2GroupCount;
+
+        // Pass 1: Assign contiguous Union-Find IDs from precomputed per-supercluster LocalGroup counts.
+        int groupCount = 0;
         for (int c = 0; c < Nc2; c++)
         {
-            var t = snap[c];
-            int cBase = c << 9;
-            for (int i = 0; i < t.K; i++)
-            {
-                int rep = t.LocalGroup[i] - 1;
-                if (rep != i)
-                    Union(parent, cBase | i, cBase | rep);
+            firstGroup[c] = groupCount;
+            groupCount += groupCounts[c];
+        }
+        if (_ufParent.Length < groupCount)
+        {
+            int newLen = Math.Max(groupCount, _ufParent.Length * 2);
+            _ufParent = new int[newLen];
+            _ufRootComp = new int[newLen];
+        }
+        int[] parent = _ufParent;
+        for (int g = 0; g < groupCount; g++) parent[g] = g;
 
-                int mask = t.Sides[i];
-                for (int sb = 0; sb < 4; sb++)
+        // Pass 2: Union cross-supercluster border pairs via L1/L2-resident bitmasks and group arrays.
+        var maskLo = _l2BorderMaskLo;
+        var maskHi = _l2BorderMaskHi;
+        var borderGroup = _l2BorderGroup;
+        for (int cy = 0; cy < Ncy2; cy++)
+        {
+            int rowStart = cy * Ncx2;
+            for (int cx = 0; cx < Ncx2; cx++)
+            {
+                int c = rowStart + cx;
+                int gCount = groupCounts[c];
+                if (gCount == 0) continue;
+                int cFirst = firstGroup[c];
+                int cMaskBase = c << 2;
+                int cGroupBase = c << 9;
+
+                if (cx + 1 < Ncx2)
                 {
-                    if ((mask & (1 << sb)) == 0) continue;
-                    int nc = NeighborCid2(c, (Side)sb);
-                    if (nc < 0) continue;
-                    int off = (sb & 1) == 0 ? t.Gx[i] - t.X0 : t.Gy[i] - t.Y0;
-                    int match = snap[nc].Slot[((sb + 2) & 3) * 128 + off];
-                    if (match >= 0)
-                        Union(parent, cBase | i, (nc << 9) | match);
+                    int nc = c + 1;
+                    int nCount = groupCounts[nc];
+                    if (nCount > 0)
+                    {
+                        int cSide = cMaskBase + (int)Side.Right;
+                        int nSide = (nc << 2) + (int)Side.Left;
+                        ulong lo = maskLo[cSide] & maskLo[nSide];
+                        ulong hi = maskHi[cSide] & maskHi[nSide];
+                        if ((lo | hi) != 0)
+                        {
+                            int nFirst = firstGroup[nc];
+                            if (gCount == 1 && nCount == 1)
+                                Union(parent, cFirst, nFirst);
+                            else
+                            {
+                                int cOff = cGroupBase + (int)Side.Right * 128;
+                                int nOff = (nc << 9) + (int)Side.Left * 128;
+                                while (lo != 0)
+                                {
+                                    int bit = BitOperations.TrailingZeroCount(lo);
+                                    lo &= lo - 1;
+                                    Union(parent, cFirst + borderGroup[cOff + bit], nFirst + borderGroup[nOff + bit]);
+                                }
+                                while (hi != 0)
+                                {
+                                    int bit = 64 + BitOperations.TrailingZeroCount(hi);
+                                    hi &= hi - 1;
+                                    Union(parent, cFirst + borderGroup[cOff + bit], nFirst + borderGroup[nOff + bit]);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (cy + 1 < Ncy2)
+                {
+                    int nc = c + Ncx2;
+                    int nCount = groupCounts[nc];
+                    if (nCount > 0)
+                    {
+                        int cSide = cMaskBase + (int)Side.Bottom;
+                        int nSide = (nc << 2) + (int)Side.Top;
+                        ulong lo = maskLo[cSide] & maskLo[nSide];
+                        ulong hi = maskHi[cSide] & maskHi[nSide];
+                        if ((lo | hi) != 0)
+                        {
+                            int nFirst = firstGroup[nc];
+                            if (gCount == 1 && nCount == 1)
+                                Union(parent, cFirst, nFirst);
+                            else
+                            {
+                                int cOff = cGroupBase + (int)Side.Bottom * 128;
+                                int nOff = (nc << 9) + (int)Side.Top * 128;
+                                while (lo != 0)
+                                {
+                                    int bit = BitOperations.TrailingZeroCount(lo);
+                                    lo &= lo - 1;
+                                    Union(parent, cFirst + borderGroup[cOff + bit], nFirst + borderGroup[nOff + bit]);
+                                }
+                                while (hi != 0)
+                                {
+                                    int bit = 64 + BitOperations.TrailingZeroCount(hi);
+                                    hi &= hi - 1;
+                                    Union(parent, cFirst + borderGroup[cOff + bit], nFirst + borderGroup[nOff + bit]);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
 
+        // Pass 3: Assign deterministic CompId in ascending (c, i) order, writing back only changed superclusters.
+        int[] rootComp = _ufRootComp;
+        Array.Clear(rootComp, 0, groupCount);
+        bool[] compValid = _l2CompValid;
+        int[] singleComp = _l2SingleComp;
+        int[]?[] multiComp = _l2MultiComp;
+        Span<int> repToComp = stackalloc int[L2SuperClusterTable.MaxK];
         int nextId = 1;
+
         for (int c = 0; c < Nc2; c++)
         {
-            var t = snap[c];
-            int cBase = c << 9;
-            for (int i = 0; i < t.K; i++)
+            int gCount = groupCounts[c];
+            if (gCount == 0) continue;
+            int cFirst = firstGroup[c];
+            if (gCount == 1)
             {
-                int root = Find(parent, cBase | i);
-                if (rootComp[root] == 0)
-                    rootComp[root] = nextId++;
-                t.CompId[i] = rootComp[root];
+                int root = Find(parent, cFirst);
+                int comp = rootComp[root];
+                if (comp == 0) rootComp[root] = comp = nextId++;
+                if (!compValid[c] || singleComp[c] != comp)
+                {
+                    var t = snap[c];
+                    t.CompId.AsSpan(0, t.K).Fill(comp);
+                    singleComp[c] = comp;
+                    compValid[c] = true;
+                }
+            }
+            else
+            {
+                var cached = multiComp[c];
+                if (cached == null || cached.Length < gCount)
+                {
+                    cached = new int[gCount];
+                    multiComp[c] = cached;
+                    compValid[c] = false;
+                }
+                bool changed = !compValid[c];
+                for (int g = 0; g < gCount; g++)
+                {
+                    int root = Find(parent, cFirst + g);
+                    int comp = rootComp[root];
+                    if (comp == 0) rootComp[root] = comp = nextId++;
+                    if (cached[g] != comp)
+                    {
+                        cached[g] = comp;
+                        changed = true;
+                    }
+                }
+                if (changed)
+                {
+                    var t = snap[c];
+                    int k = t.K;
+                    var lg = t.LocalGroup;
+                    var compIds = t.CompId;
+                    int g = 0;
+                    for (int i = 0; i < k; i++)
+                    {
+                        int rep = lg[i] - 1;
+                        if (rep == i) repToComp[i] = cached[g++];
+                        compIds[i] = repToComp[rep];
+                    }
+                    compValid[c] = true;
+                }
             }
         }
     }
@@ -1342,7 +1564,7 @@ public sealed partial class HpaStar2Level
             newTables[i] = RentL1Table();
         if (dirtyCount > 8)
         {
-            Parallel.For(0, dirtyCount, i => PrepareUpdatedL1(_dirtyL1List[i], newTables[i]));
+            _parallelExecutor.ParallelFor(0, dirtyCount, i => PrepareUpdatedL1(_dirtyL1List[i], newTables[i]));
         }
         else
         {
@@ -1445,7 +1667,7 @@ public sealed partial class HpaStar2Level
             {
                 if (inPlaceCount > 4)
                 {
-                    Parallel.For(0, l2Dirty, i =>
+                    _parallelExecutor.ParallelFor(0, l2Dirty, i =>
                     {
                         if (!inPlace[i]) return;
                         UpdateL2InPlace(L2Tables[_dirtyL2List[i]], parallelInner: false,
@@ -1477,6 +1699,7 @@ public sealed partial class HpaStar2Level
                     {
                         if (inPlaceCompDirty[i]) compDirtyL2 = true;
                         RecomputeLocalGroup(L2Tables[c2]);
+                        UpdateL2ComponentSummary(c2, L2Tables[c2]);
                     }
                     return;
                 }
@@ -1498,7 +1721,7 @@ public sealed partial class HpaStar2Level
                 }
                 if (!L2EntranceSetEqual(nsc, oldSc)) fastDirty[c2] = true;
                 if (L2TopoEqual(nsc, oldSc)) oldSc.CompId.AsSpan().CopyTo(nsc.CompId);
-                else compDirtyL2 = true;
+                else { compDirtyL2 = true; UpdateL2ComponentSummary(c2, nsc); }
                 L2Tables[c2] = nsc;
                 ReturnL2Table(oldSc);
             }
@@ -1511,7 +1734,7 @@ public sealed partial class HpaStar2Level
                 int last = Math.Min(l2Dirty, first + RebuildWave), work = 0;
                 for (int i = first; i < last; i++) if (!inPlace[i]) work++;
                 if (work > 4)
-                    Parallel.For(first, last, i =>
+                    _parallelExecutor.ParallelFor(first, last, i =>
                     {
                         if (inPlace[i]) return;
                         int c2 = _dirtyL2List[i];
@@ -1587,7 +1810,11 @@ public sealed partial class HpaStar2Level
         Array.Clear(newTables, 0, dirtyCount);
         _dirtyL1List.Clear();
 
-        if (EnableLowerBoundHeuristic) _lowerBoundGraph?.Ensure(this);
+        if (EnableLowerBoundHeuristic)
+        {
+            if (_lowerBoundGraph != null) _lowerBoundGraph.Ensure(this);
+            else if (IsLowerBoundUseful) GetLowerBoundGraph();
+        }
         MapVersion++;
         NavigationRevision++;
         return (dirtyCount, changed, l2Rebuilt);

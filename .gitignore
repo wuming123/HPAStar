@@ -5,3 +5,5 @@
 **/BenchmarkDotNet.Artifacts/
 combined.txt
 **/combined.txt
+*.uid
+**/*.uid

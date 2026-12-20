@@ -21,8 +21,6 @@ internal static class HeuristicTests
         try
         {
             QueryContext2Level.HeuristicWeightPercent = 100;
-            HpaStar2Level.LowerBoundGroupShift = 2;
-            CheckGuideProjection();
             foreach (int shift in new[] { 4, 3, 2 })
             {
                 HpaStar2Level.LowerBoundGroupShift = shift;
@@ -108,46 +106,6 @@ internal static class HeuristicTests
         Console.WriteLine("Sparsification matches the wide reference at equality, saturation, missing edges and wide costs: PASS");
     }
 
-    private static void CheckGuideProjection()
-    {
-        const int size = 384;
-        var map = BenchmarkScenario.CreateMap(MapKind.RandomObstacles, WeightMode.Mixed1To31, size);
-        var engine = new HpaStar2Level(map, size, size, 2);
-        engine.Build();
-        var guide = engine.GetLowerBoundGraph().Guide!;
-        var direct = new L2LowerBoundGraph(engine.Nc2, 3, forward: true);
-
-        void Compare()
-        {
-            direct.Ensure(engine);
-            Require(guide.NodeGroup.AsSpan().SequenceEqual(direct.NodeGroup), "Projected guide maps entrances differently");
-            for (int cid = 0; cid < engine.Nc2; cid++)
-            {
-                int groupBase = cid << direct.GroupBits;
-                CompareEdges(guide.Blocks[cid].Internal, direct.Blocks[cid].Internal, groupBase);
-                CompareEdges(guide.Blocks[cid].Boundary, direct.Blocks[cid].Boundary, groupBase);
-            }
-        }
-
-        Compare();
-        engine.SetRegionCost(120, 120, 136, 136, 0);
-        engine.ApplyUpdates();
-        for (int cid = 0; cid < engine.Nc2; cid++) direct.Invalidate(cid);
-        Compare();
-        Console.WriteLine("Projected guide matches direct projection before and after a topology update: PASS");
-    }
-
-    private static void CompareEdges(L2LowerBoundGraph.EdgeBlock a, L2LowerBoundGraph.EdgeBlock b, int groupBase)
-    {
-        Require(a.Offset.AsSpan().SequenceEqual(b.Offset), "Projected guide row offsets differ");
-        for (int edge = 0; edge < a.Offset[^1]; edge++)
-        {
-            a.ReadEdge(edge, groupBase, out int target, out int weight);
-            b.ReadEdge(edge, groupBase, out int referenceTarget, out int referenceWeight);
-            Require(target == referenceTarget && weight == referenceWeight, "Projected guide edge differs");
-        }
-    }
-
     private static void CheckMaximumAuxiliaryIndex()
     {
         var graph = new L2LowerBoundGraph(256, 2);
@@ -175,8 +133,6 @@ internal static class HeuristicTests
         block.Weight = [];
         // Request group 127 in the last supercluster; exercise the upper mask bit.
         var start = new InsDataL2 { Cid = 255, ECount = 1 };
-        graph.Guide!.NodeGroup[physicalBase] = graph.Guide.NodeGroup[physicalBase + 1] = 16383;
-        graph.Guide.NodeGroup[physicalBase + 2] = 16382;
         typeof(L2LowerBoundSearch).GetField("_generation", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(search, int.MaxValue);
         search.Prepare(graph, goal, 1, 0, start);
         Require(search.Bound(32767) == 70001, "High request-mask bit or generation wrap failed");
@@ -322,10 +278,8 @@ internal static class HeuristicTests
         search.Prepare(graph, goal, gy * h.W + gx, h.NavigationRevision, start);
         var stampField = typeof(L2LowerBoundSearch).GetField("_blockStamp", BindingFlags.NonPublic | BindingFlags.Instance)!;
         var stampsBefore = ((int[])stampField.GetValue(search)!).ToArray();
-        var potentialMethod = typeof(L2LowerBoundSearch).GetMethod("Potential", BindingFlags.NonPublic | BindingFlags.Instance)!;
-        var potentialBefore = Enumerable.Range(0, graph.NodeCount).Select(i => (int)potentialMethod.Invoke(search, new object[] { i })!).ToArray();
-        // Independent full reverse Dijkstra checks the partially settled, potential-
-        // guided radix search against exact distances on the auxiliary graph itself.
+        // Independent full reverse Dijkstra checks the partially settled radix search
+        // against exact distances on the auxiliary graph itself.
         var exact = Enumerable.Repeat(int.MaxValue, graph.NodeCount).ToArray();
         var queue = new PriorityQueue<int, int>();
         void Seed(int node, int distance)
@@ -335,53 +289,66 @@ internal static class HeuristicTests
         }
         for (int i = 0; i < goal.ECount; i++)
             Seed(graph.NodeGroup[goal.Cid * 512 + goal.EIdx[i]], goal.Ed[i]);
+        void ForEachGraphEdge(int u, Action<int, int> visit)
+        {
+            var cluster = graph.Blocks[u >> graph.GroupBits];
+            int local = u & graph.GroupMask, groupBase = u - local, groupSize = graph.GroupMask + 1;
+            var internalBlock = cluster.Internal;
+            if (internalBlock.DenseInternal.Length != 0)
+            {
+                int row = local * groupSize;
+                for (int j = 0; j < groupSize; j++)
+                {
+                    ushort w = internalBlock.DenseInternal[row + j];
+                    if (w != ushort.MaxValue) visit(groupBase | j, w);
+                }
+            }
+            else if (internalBlock.DenseInternalWide.Length != 0)
+            {
+                int row = local * groupSize;
+                for (int j = 0; j < groupSize; j++)
+                {
+                    int w = internalBlock.DenseInternalWide[row + j];
+                    if (w != int.MaxValue) visit(groupBase | j, w);
+                }
+            }
+            else
+                for (int e = internalBlock.Offset[local]; e < internalBlock.Offset[local + 1]; e++)
+                {
+                    internalBlock.ReadEdge(e, groupBase, out int target, out int weight);
+                    visit(target, weight);
+                }
+            var boundary = cluster.Boundary;
+            for (int e = boundary.Offset[local]; e < boundary.Offset[local + 1]; e++)
+            {
+                boundary.ReadEdge(e, groupBase, out int target, out int weight);
+                visit(target, weight);
+            }
+        }
         while (queue.TryDequeue(out int u, out int du))
         {
             if (du != exact[u]) continue;
-            var cluster = graph.Blocks[u >> graph.GroupBits];
-            int local = u & graph.GroupMask;
-            foreach (var block in new[] { cluster.Internal, cluster.Boundary })
-            for (int e = block.Offset[local]; e < block.Offset[local + 1]; e++)
-            {
-                block.ReadEdge(e, u - local, out int target, out int weight);
-                Seed(target, du + weight);
-            }
+            ForEachGraphEdge(u, (target, weight) => Seed(target, du + weight));
         }
         for (int u = 0; u < graph.NodeCount; u++)
         {
             Require(search.Bound(u) <= exact[u], "Auxiliary bound exceeds exact reverse distance");
-            var cluster = graph.Blocks[u >> graph.GroupBits];
-            int local = u & graph.GroupMask;
-            foreach (var block in new[] { cluster.Internal, cluster.Boundary })
-            for (int e = block.Offset[local]; e < block.Offset[local + 1]; e++)
-            {
-                block.ReadEdge(e, u - local, out int target, out int weight);
-                Require((long)search.Bound(target) <= (long)weight + search.Bound(u),
-                    "Inconsistent auxiliary radix frontier");
-            }
+            int bu = search.Bound(u);
+            ForEachGraphEdge(u, (target, weight) =>
+                Require((long)search.Bound(target) <= (long)weight + bu,
+                    "Inconsistent auxiliary radix frontier"));
         }
         Require(stampsBefore.SequenceEqual((int[])stampField.GetValue(search)!), "Bound initialized untouched blocks");
         search.Prepare(graph, goal, gy * h.W + gx, h.NavigationRevision);
-        for (int i = 0; i < graph.NodeCount; i++)
-            Require(potentialBefore[i] == (int)potentialMethod.Invoke(search, new object[] { i })!, "Potential changed during resumed search");
         for (int u = 0; u < graph.NodeCount; u++)
             Require(search.Bound(u) == exact[u], "Completed radix search differs from independent Dijkstra");
-        // Reusing generation 1 must not expose stale data, including in the guide.
-        void ForceWrap(L2LowerBoundSearch instance) {
-            var flags = BindingFlags.NonPublic | BindingFlags.Instance;
-            typeof(L2LowerBoundSearch).GetField("_generation", flags)!.SetValue(instance, int.MaxValue);
-            Array.Fill((int[])stampField.GetValue(instance)!, 1);
-            Array.Fill((int[])typeof(L2LowerBoundSearch).GetField("_potentialStamp", flags)!.GetValue(instance)!, 1);
-            Array.Fill((int[])typeof(L2LowerBoundSearch).GetField("_potentialCache", flags)!.GetValue(instance)!, int.MaxValue);
-            Array.Fill(instance.Distance, 0);
-            Array.Fill((sbyte[])typeof(L2LowerBoundSearch).GetField("_bucket", flags)!.GetValue(instance)!, (sbyte)-2);
-            if (typeof(L2LowerBoundSearch).GetField("_guideSearch", flags)!.GetValue(instance) is L2LowerBoundSearch guide) ForceWrap(guide);
-        }
-        ForceWrap(search);
+        // Reusing generation 1 must not expose stale data.
+        var flags = BindingFlags.NonPublic | BindingFlags.Instance;
+        typeof(L2LowerBoundSearch).GetField("_generation", flags)!.SetValue(search, int.MaxValue);
+        Array.Fill((int[])stampField.GetValue(search)!, 1);
+        Array.Fill(search.Distance, 0);
+        Array.Fill((sbyte[])typeof(L2LowerBoundSearch).GetField("_bucket", flags)!.GetValue(search)!, (sbyte)-2);
         search.Prepare(graph, goal, gy * h.W + gx, h.NavigationRevision + 1, start);
-        int cap = (int)typeof(L2LowerBoundSearch).GetField("_potentialCap", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(search)!;
-        for (int i = 0; i < graph.NodeCount; i++)
-            Require((int)potentialMethod.Invoke(search, new object[] { i })! <= cap, "Stale potential cache after wrap");
         search.Prepare(graph, goal, gy * h.W + gx, h.NavigationRevision + 1);
         for (int u = 0; u < graph.NodeCount; u++)
             Require(search.Bound(u) == exact[u], "Stamp generation wrap corrupted distances");

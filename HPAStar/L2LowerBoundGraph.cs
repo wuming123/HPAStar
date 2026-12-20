@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 using System.Runtime.InteropServices;
@@ -6,15 +7,36 @@ using System.Runtime.InteropServices;
 namespace HPAStar;
 
 // Directed quotient of the actual L2 graph. Contracting spatial groups can only lower costs.
-// Updates rebuild only affected CSR blocks, using a single reusable matrix per resolution.
+// Updates rebuild only affected blocks, using reusable per-worker scratch per resolution.
 internal sealed class L2LowerBoundGraph
 {
     private readonly int _shift, _segments, _groups;
-    private readonly int[] _matrix;
     private readonly bool[] _dirty;
+    private readonly int[] _affectedBuffer;
     private bool _reverseDirty = true;
-    private ushort[] _witnessScratch = [], _witnessTranspose = [];
-    private readonly EdgeBlock _boundaryScratch;
+    private readonly BuildScratch _serialScratch;
+    private readonly Stack<BuildScratch> _scratchPool = new();
+
+    private sealed class BuildScratch
+    {
+        internal readonly int[] Matrix;
+        internal ushort[] WitnessScratch = [], WitnessTranspose = [];
+        internal readonly EdgeBlock BoundaryScratch;
+
+        internal BuildScratch(L2LowerBoundGraph graph)
+        {
+            Matrix = new int[graph._groups * graph._groups];
+            BoundaryScratch = new EdgeBlock(graph._groups);
+        }
+
+        internal void EnsureWitnessCapacity(int words)
+        {
+            if (WitnessScratch.Length >= words) return;
+            WitnessScratch = new ushort[words];
+            WitnessTranspose = new ushort[words];
+        }
+    }
+
     internal sealed class EdgeBlock
     {
         internal const int InternalTargetBits = 7;
@@ -26,7 +48,16 @@ internal sealed class L2LowerBoundGraph
         internal ushort[] Target = Array.Empty<ushort>();
         internal int[] Weight = Array.Empty<int>();
         internal uint[] PackedInternal = Array.Empty<uint>();
+        // Metric-closed dense internal matrix (groups x groups) enabling same-supercluster
+        // pruning and contiguous AVX2 relaxation without gather instructions.
+        internal ushort[] DenseInternal = Array.Empty<ushort>();
+        internal int[] DenseInternalWide = Array.Empty<int>();
+        internal ulong NonEmptyRowsLow, NonEmptyRowsHigh;
         internal EdgeBlock(int groups) => Offset = new int[groups + 1];
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal bool HasDenseRow(int local) =>
+            local < 64 ? (NonEmptyRowsLow & (1UL << local)) != 0 : (NonEmptyRowsHigh & (1UL << (local - 64))) != 0;
 
         internal void ReadEdge(int index, int groupBase, out int target, out int weight)
         {
@@ -46,11 +77,17 @@ internal sealed class L2LowerBoundGraph
     internal sealed class ClusterBlock
     {
         internal readonly EdgeBlock Internal, Boundary;
-        internal ClusterBlock(int groups) { Internal = new EdgeBlock(groups); Boundary = new EdgeBlock(groups); }
+        // Fast path for non-corner groups with 0 or 1 boundary edge:
+        // 0 = no edge, uint.MaxValue = multiple edges (use Boundary CSR), else ((uint)weight << 16) | target.
+        internal readonly uint[] SingleBoundary;
+        internal ClusterBlock(int groups)
+        {
+            Internal = new EdgeBlock(groups);
+            Boundary = new EdgeBlock(groups);
+            SingleBoundary = new uint[groups];
+        }
     }
     internal readonly ClusterBlock[] Blocks;
-    private readonly bool _forward;
-    internal readonly L2LowerBoundGraph? Guide;
     internal int GroupBits => 9 - _shift;
     internal int GroupMask => _groups - 1;
     internal readonly ushort[] NodeGroup;
@@ -58,37 +95,43 @@ internal sealed class L2LowerBoundGraph
     internal int GroupShift => _shift;
     internal long Revision { get; private set; }
 
-    internal L2LowerBoundGraph(int clusterCount, int groupShift, bool forward = false)
+    internal L2LowerBoundGraph(int clusterCount, int groupShift)
     {
-        if (groupShift < 2 || groupShift > 5) throw new ArgumentOutOfRangeException(nameof(groupShift));
+        if (groupShift < 2 || groupShift > 7) throw new ArgumentOutOfRangeException(nameof(groupShift));
         _shift = groupShift;
         _segments = 128 >> groupShift;
         _groups = 4 * _segments;
         NodeCount = clusterCount * _groups;
         NodeGroup = new ushort[clusterCount * 512];
-        _boundaryScratch = new EdgeBlock(_groups);
-        _forward = forward;
         Blocks = new ClusterBlock[clusterCount];
         for (int i = 0; i < clusterCount; i++) Blocks[i] = new ClusterBlock(_groups);
-        if (groupShift == 2) Guide = new L2LowerBoundGraph(clusterCount, 3, true);
-        _matrix = new int[_groups * _groups];
+        _serialScratch = new BuildScratch(this);
         _dirty = new bool[clusterCount];
+        _affectedBuffer = new int[clusterCount];
         Array.Fill(_dirty, true);
     }
+
+    internal bool IsDirty => Volatile.Read(ref _reverseDirty);
 
     internal void Invalidate(int cid)
     {
         Revision++;
-        _dirty[cid] = true; _reverseDirty = true; Guide?.Invalidate(cid);
+        _dirty[cid] = true; Volatile.Write(ref _reverseDirty, true);
     }
 
-    internal void Ensure(HpaStar2Level h) => Ensure(h, null);
-
-    private void Ensure(HpaStar2Level h, bool[]? projectedFromFine)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void Ensure(HpaStar2Level h)
     {
-        if (!_reverseDirty) return;
+        if (!Volatile.Read(ref _reverseDirty)) return;
+        EnsureSlow(h);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void EnsureSlow(HpaStar2Level h)
+    {
+        int clusterCount = Blocks.Length;
         // Publish every changed mapping before rebuilding any incident boundary.
-        for (int cid = 0; cid < Blocks.Length; cid++)
+        for (int cid = 0; cid < clusterCount; cid++)
         {
             if (!_dirty[cid]) continue;
             var sc = h.L2Tables[cid];
@@ -100,7 +143,10 @@ internal sealed class L2LowerBoundGraph
                 NodeGroup[nodeBase + e] = checked((ushort)(groupBase + side * _segments + (offset >> _shift)));
             }
         }
-        for (int cid = 0; cid < Blocks.Length; cid++)
+
+        int affectedCount = 0;
+        var affected = _affectedBuffer;
+        for (int cid = 0; cid < clusterCount; cid++)
         {
             bool changed = _dirty[cid];
             for (int side = 0; side < 4 && !changed; side++)
@@ -108,23 +154,54 @@ internal sealed class L2LowerBoundGraph
                 int neighbour = h.NeighborCid2(cid, (Side)side);
                 if (neighbour >= 0 && _dirty[neighbour]) changed = true;
             }
-            if (!changed) continue;
-            if (_dirty[cid] && (projectedFromFine == null || !projectedFromFine[cid]))
-            {
-                Array.Fill(_matrix, int.MaxValue);
-                BuildMatrix(cid, h);
-                RebuildInternalBlock(cid);
-            }
-            if (_forward) RebuildForwardBlock(cid, h);
-            else RebuildReverseBlock(cid, h);
+            if (changed) affected[affectedCount++] = cid;
         }
-        Guide?.Ensure(h, _dirty);
+
+        if (affectedCount >= 8 && h.ParallelExecutor.ConcurrencyLevel > 1)
+            RebuildAffectedParallel(h, affectedCount);
+        else
+            for (int i = 0; i < affectedCount; i++)
+                RebuildCluster(affected[i], h, _serialScratch);
+
         Array.Clear(_dirty);
-        _reverseDirty = false;
+        Volatile.Write(ref _reverseDirty, false);
     }
 
-    private void BuildMatrix(int cid, HpaStar2Level h)
+    private void RebuildAffectedParallel(HpaStar2Level h, int affectedCount)
     {
+        var affected = _affectedBuffer;
+        h.ParallelExecutor.ParallelFor(0, affectedCount,
+            () =>
+            {
+                lock (_scratchPool)
+                    return _scratchPool.Count > 0 ? _scratchPool.Pop() : new BuildScratch(this);
+            },
+            (i, scratch) =>
+            {
+                RebuildCluster(affected[i], h, scratch);
+                return scratch;
+            },
+            scratch =>
+            {
+                lock (_scratchPool)
+                    if (_scratchPool.Count < 16) _scratchPool.Push(scratch);
+            });
+    }
+
+    private void RebuildCluster(int cid, HpaStar2Level h, BuildScratch scratch)
+    {
+        if (_dirty[cid])
+        {
+            Array.Fill(scratch.Matrix, int.MaxValue);
+            BuildMatrix(cid, h, scratch);
+            RebuildInternalBlock(cid, scratch.Matrix);
+        }
+        RebuildReverseBlock(cid, h, scratch.BoundaryScratch);
+    }
+
+    private void BuildMatrix(int cid, HpaStar2Level h, BuildScratch scratch)
+    {
+        var matrix = scratch.Matrix;
         Span<byte> present = stackalloc byte[_groups];
         present.Clear();
         var sc = h.L2Tables[cid];
@@ -139,132 +216,136 @@ internal sealed class L2LowerBoundGraph
                 int b = NodeGroup[nodeBase + target] - groupBase;
                 if (a == b) continue;
                 int index = a * _groups + b;
-                if (weight < _matrix[index]) _matrix[index] = weight;
+                if (weight < matrix[index]) matrix[index] = weight;
             }
         }
-        // Coarse groups are unions of adjacent fine groups. Project the raw
-        // minima before sparsification so the guide gets the same directed edges.
-        Guide?.ProjectFineMatrix(cid, _matrix, present);
-        SparsifyPresent(present);
+        ClosePresent(matrix, present);
     }
 
-    private void ProjectFineMatrix(int cid, int[] fineMatrix, ReadOnlySpan<byte> finePresent)
-    {
-        int fineGroups = finePresent.Length;
-        Span<byte> present = stackalloc byte[_groups];
-        for (int a = 0; a < _groups; a++)
-        {
-            int fineA = a << 1;
-            present[a] = (byte)(finePresent[fineA] | finePresent[fineA + 1]);
-            int top = fineA * fineGroups, bottom = top + fineGroups;
-            int row = a * _groups;
-            for (int b = 0; b < _groups; b++)
-            {
-                int fineB = b << 1;
-                int upper = Math.Min(fineMatrix[top + fineB], fineMatrix[top + fineB + 1]);
-                int lower = Math.Min(fineMatrix[bottom + fineB], fineMatrix[bottom + fineB + 1]);
-                _matrix[row + b] = a == b ? int.MaxValue : Math.Min(upper, lower);
-            }
-        }
-        SparsifyPresent(present);
-        RebuildInternalBlock(cid);
-    }
-
-    private void SparsifyPresent(ReadOnlySpan<byte> present)
+    // All-pairs metric closure inside one supercluster preserves every shortest-path
+    // distance on the quotient graph while enabling same-supercluster pruning during search.
+    private void ClosePresent(int[] matrix, ReadOnlySpan<byte> present)
     {
         Span<int> active = stackalloc int[_groups];
         int count = 0;
         for (int group = 0; group < _groups; group++)
             if (present[group] != 0) active[count++] = group;
-        Sparsify(_matrix, active[..count]);
+        if (count < 3) return;
+
+        const int Infinity = int.MaxValue / 4;
+        int n = _groups;
+        ref int matRef = ref MemoryMarshal.GetArrayDataReference(matrix);
+        for (int i = 0; i < matrix.Length; i++)
+            if (Unsafe.Add(ref matRef, i) == int.MaxValue) Unsafe.Add(ref matRef, i) = Infinity;
+        for (int i = 0; i < n; i++) Unsafe.Add(ref matRef, i * n + i) = 0;
+
+        bool useSimd = Vector256.IsHardwareAccelerated && n >= Vector256<int>.Count;
+        for (int ki = 0; ki < count; ki++)
+        {
+            int k = active[ki];
+            int kRow = k * n;
+            for (int ai = 0; ai < count; ai++)
+            {
+                int a = active[ai];
+                if (a == k) continue;
+                int aRow = a * n;
+                int dak = Unsafe.Add(ref matRef, aRow + k);
+                if (dak >= Infinity) continue;
+                if (useSimd)
+                {
+                    var vDak = Vector256.Create(dak);
+                    for (int b = 0; b < n; b += 8)
+                    {
+                        var vCur = Vector256.LoadUnsafe(ref matRef, (nuint)(aRow + b));
+                        var vVia = vDak + Vector256.LoadUnsafe(ref matRef, (nuint)(kRow + b));
+                        Vector256.StoreUnsafe(Vector256.Min(vCur, vVia), ref matRef, (nuint)(aRow + b));
+                    }
+                }
+                else
+                {
+                    for (int b = 0; b < n; b++)
+                    {
+                        int via = dak + Unsafe.Add(ref matRef, kRow + b);
+                        ref int cur = ref Unsafe.Add(ref matRef, aRow + b);
+                        if (via < cur) cur = via;
+                    }
+                }
+            }
+        }
+
+        for (int i = 0; i < matrix.Length; i++)
+            if (Unsafe.Add(ref matRef, i) >= Infinity) Unsafe.Add(ref matRef, i) = int.MaxValue;
+        for (int i = 0; i < n; i++) Unsafe.Add(ref matRef, i * n + i) = int.MaxValue;
     }
 
     // Internal topology changes only in dirty clusters; neighbouring clusters
     // refresh their small boundary CSR without rescanning a dense local matrix.
-    private void RebuildInternalBlock(int cid)
+    private void RebuildInternalBlock(int cid, int[] matrix)
     {
         var block = Blocks[cid].Internal;
-        var offsets = block.Offset;
-        Array.Clear(offsets);
+        int n = _groups;
+        int total = n * n;
         int maximumWeight = 0;
-        for (int a = 0; a < _groups; a++)
-            for (int b = 0; b < _groups; b++)
-            {
-                int weight = _matrix[a * _groups + b];
-                if (weight == int.MaxValue) continue;
-                maximumWeight = Math.Max(maximumWeight, weight);
-                offsets[(_forward ? a : b) + 1]++;
-            }
-        for (int i = 1; i < offsets.Length; i++) offsets[i] += offsets[i - 1];
-        int edges = offsets[_groups], groupBase = cid * _groups;
-        bool packed = maximumWeight <= EdgeBlock.MaxPackedWeight;
-        if (packed)
+        ulong nonEmptyLow = 0, nonEmptyHigh = 0;
+        ref int matRef = ref MemoryMarshal.GetArrayDataReference(matrix);
+        for (int a = 0; a < n; a++)
         {
-            block.Target = Array.Empty<ushort>();
-            block.Weight = Array.Empty<int>();
-            if (block.PackedInternal.Length < edges) block.PackedInternal = new uint[edges];
+            int aRow = a * n;
+            for (int b = 0; b < n; b++)
+            {
+                int weight = Unsafe.Add(ref matRef, aRow + b);
+                if (weight == int.MaxValue) continue;
+                if (weight > maximumWeight) maximumWeight = weight;
+                if (b < 64) nonEmptyLow |= 1UL << b;
+                else nonEmptyHigh |= 1UL << (b - 64);
+            }
+        }
+
+        block.NonEmptyRowsLow = nonEmptyLow;
+        block.NonEmptyRowsHigh = nonEmptyHigh;
+        block.PackedInternal = Array.Empty<uint>();
+        block.Target = Array.Empty<ushort>();
+        block.Weight = Array.Empty<int>();
+        Array.Clear(block.Offset);
+
+        if ((nonEmptyLow | nonEmptyHigh) == 0)
+        {
+            block.DenseInternal = Array.Empty<ushort>();
+            block.DenseInternalWide = Array.Empty<int>();
+            return;
+        }
+
+        if (maximumWeight < ushort.MaxValue)
+        {
+            block.DenseInternalWide = Array.Empty<int>();
+            if (block.DenseInternal.Length < total) block.DenseInternal = GC.AllocateUninitializedArray<ushort>(total);
+            ref ushort dstRef = ref MemoryMarshal.GetArrayDataReference(block.DenseInternal);
+            for (int a = 0; a < n; a++)
+            {
+                int aRow = a * n;
+                for (int b = 0; b < n; b++)
+                {
+                    int w = Unsafe.Add(ref matRef, aRow + b);
+                    Unsafe.Add(ref dstRef, b * n + a) = w == int.MaxValue ? ushort.MaxValue : (ushort)w;
+                }
+            }
         }
         else
         {
-            block.PackedInternal = Array.Empty<uint>();
-            if (block.Target.Length < edges) { block.Target = new ushort[edges]; block.Weight = new int[edges]; }
-        }
-        for (int a = 0; a < _groups; a++)
-            for (int b = 0; b < _groups; b++)
+            block.DenseInternal = Array.Empty<ushort>();
+            if (block.DenseInternalWide.Length < total) block.DenseInternalWide = GC.AllocateUninitializedArray<int>(total);
+            ref int dstRef = ref MemoryMarshal.GetArrayDataReference(block.DenseInternalWide);
+            for (int a = 0; a < n; a++)
             {
-                int weight = _matrix[a * _groups + b];
-                if (weight == int.MaxValue) continue;
-                int index = offsets[_forward ? a : b]++;
-                int target = _forward ? b : a;
-                if (packed) block.PackedInternal[index] = ((uint)weight << EdgeBlock.InternalTargetBits) | (uint)target;
-                else
-                {
-                    block.Target[index] = checked((ushort)(groupBase + target));
-                    block.Weight[index] = weight;
-                }
+                int aRow = a * n;
+                for (int b = 0; b < n; b++)
+                    Unsafe.Add(ref dstRef, b * n + a) = Unsafe.Add(ref matRef, aRow + b);
             }
-        for (int i = _groups; i > 0; i--) offsets[i] = offsets[i - 1];
-        offsets[0] = 0;
-    }
-
-    private void RebuildForwardBlock(int cid, HpaStar2Level h)
-    {
-        var block = _boundaryScratch;
-        var offsets = block.Offset;
-        Array.Clear(offsets);
-        int groupBase = cid * _groups, nodeBase = cid * 512;
-        for (int i = 0; i < h.L2Tables[cid].K; i++)
-        {
-            long partners = h.BoundaryPartner[nodeBase + i];
-            int group = NodeGroup[nodeBase + i] - groupBase;
-            if ((int)partners >= 0) offsets[group + 1]++;
-            if ((int)(partners >> 32) >= 0) offsets[group + 1]++;
         }
-        for (int i = 1; i < offsets.Length; i++) offsets[i] += offsets[i - 1];
-        int edges = offsets[_groups];
-        if (block.Target.Length < edges) { block.Target = new ushort[edges]; block.Weight = new int[edges]; }
-        for (int i = 0; i < h.L2Tables[cid].K; i++)
-        {
-            long partners = h.BoundaryPartner[nodeBase + i];
-            AddForwardBoundary((int)partners, NodeGroup[nodeBase + i] - groupBase, h, block);
-            AddForwardBoundary((int)(partners >> 32), NodeGroup[nodeBase + i] - groupBase, h, block);
-        }
-        for (int i = _groups; i > 0; i--) offsets[i] = offsets[i - 1];
-        offsets[0] = 0;
-        CopyUniqueBoundaryRows(block, Blocks[cid].Boundary);
     }
 
-    private void AddForwardBoundary(int target, int group, HpaStar2Level h, EdgeBlock block)
+    private void RebuildReverseBlock(int cid, HpaStar2Level h, EdgeBlock block)
     {
-        if (target < 0) return;
-        int pos = h.FlatPos2[target], index = block.Offset[group]++;
-        block.Target[index] = NodeGroup[target];
-        block.Weight[index] = h.Walk[(pos & 0xFFFF) * h.W + (pos >> 16)];
-    }
-
-    private void RebuildReverseBlock(int cid, HpaStar2Level h)
-    {
-        var block = _boundaryScratch;
         var offsets = block.Offset;
         Array.Clear(offsets);
         int groupBase = cid * _groups;
@@ -300,6 +381,22 @@ internal sealed class L2LowerBoundGraph
         for (int i = _groups; i > 0; i--) offsets[i] = offsets[i - 1];
         offsets[0] = 0;
         CopyUniqueBoundaryRows(block, Blocks[cid].Boundary);
+        PopulateSingleBoundary(Blocks[cid].Boundary, Blocks[cid].SingleBoundary);
+    }
+
+    private static void PopulateSingleBoundary(EdgeBlock boundary, uint[] single)
+    {
+        var offsets = boundary.Offset;
+        var targets = boundary.Target;
+        var weights = boundary.Weight;
+        for (int row = 0; row < single.Length; row++)
+        {
+            int start = offsets[row], count = offsets[row + 1] - start;
+            if (count == 0) single[row] = 0;
+            else if (count == 1 && weights[start] <= 0xFFFE)
+                single[row] = ((uint)weights[start] << 16) | targets[start];
+            else single[row] = uint.MaxValue;
+        }
     }
 
     private void AddBoundary(int target, int fromGroup, int cid, HpaStar2Level h, EdgeBlock block)
@@ -359,27 +456,22 @@ internal sealed class L2LowerBoundGraph
     // Remove only edges with a two-edge witness in the original matrix. Each
     // witness edge has strictly smaller positive cost, so simultaneous removal
     // preserves every shortest distance. No all-pairs metric closure is needed.
-    internal void Sparsify(int[] matrix, ReadOnlySpan<int> active)
+    internal void Sparsify(int[] matrix, ReadOnlySpan<int> active) => Sparsify(matrix, active, _serialScratch);
+
+    private void Sparsify(int[] matrix, ReadOnlySpan<int> active, BuildScratch scratch)
     {
         if (Avx2.IsSupported && active.Length >= 32 &&
             !matrix.AsSpan().ContainsAnyInRange((int)ushort.MaxValue, int.MaxValue - 1))
-            SparsifyNarrow(matrix, active);
+            SparsifyNarrow(matrix, active, scratch);
         else
-            SparsifyWide(matrix, active);
+            SparsifyWide(matrix, active, scratch);
     }
 
-    private void EnsureWitnessCapacity(int words)
+    private void SparsifyNarrow(int[] matrix, ReadOnlySpan<int> active, BuildScratch scratch)
     {
-        if (_witnessScratch.Length >= words) return;
-        _witnessScratch = new ushort[words];
-        _witnessTranspose = new ushort[words];
-    }
-
-    private void SparsifyNarrow(int[] matrix, ReadOnlySpan<int> active)
-    {
-        EnsureWitnessCapacity(matrix.Length);
-        var distance = _witnessScratch;
-        var transpose = _witnessTranspose;
+        scratch.EnsureWitnessCapacity(matrix.Length);
+        var distance = scratch.WitnessScratch;
+        var transpose = scratch.WitnessTranspose;
         for (int a = 0; a < _groups; a++)
             for (int b = 0; b < _groups; b++)
             {
@@ -410,14 +502,14 @@ internal sealed class L2LowerBoundGraph
             }
     }
 
-    private void SparsifyWide(int[] matrix, ReadOnlySpan<int> active)
+    private void SparsifyWide(int[] matrix, ReadOnlySpan<int> active, BuildScratch scratch)
     {
         // An entire 128x128 cluster at cost 31 is far below this finite sentinel.
         const int Infinity = int.MaxValue / 4;
         // Share scratch with the narrow path. Grow once if this graph needs wide values.
-        EnsureWitnessCapacity(matrix.Length * 2);
-        var distance = MemoryMarshal.Cast<ushort, int>(_witnessScratch.AsSpan());
-        var transpose = MemoryMarshal.Cast<ushort, int>(_witnessTranspose.AsSpan());
+        scratch.EnsureWitnessCapacity(matrix.Length * 2);
+        var distance = MemoryMarshal.Cast<ushort, int>(scratch.WitnessScratch.AsSpan());
+        var transpose = MemoryMarshal.Cast<ushort, int>(scratch.WitnessTranspose.AsSpan());
         for (int a = 0; a < _groups; a++)
             for (int b = 0; b < _groups; b++)
             {
