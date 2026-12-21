@@ -5,7 +5,7 @@
 High-performance **2-level Hierarchical Pathfinding A\*** engine in pure C# for large 2D rectangular weighted grids up to **2048×2048** with cell costs **0..31**, built with **zero external dependencies**, **AVX2 SIMD acceleration**, **0 B steady-state query allocation**, **local incremental updates**, and an **async multi-threaded query pool**.
 
 - **Zero dependencies & NativeAOT-ready**: pure .NET with `IsAotCompatible=true`
-- **25× – 332× faster than optimized Flat A\*** on 2048×2048 maps, with **0.18% – 0.67% average cost excess** on mixed weights
+- **25× – 354× faster than optimized Flat A\*** on 2048×2048 maps, with **0.18% – 0.67% average cost excess** on mixed weights
 - **0 B / query** steady-state heap allocation on synchronous queries via `QueryContext2Level`
 - **Local incremental updates**: repairs only affected L1 clusters, L2 rows, and connectivity components, remaining byte-for-byte consistent with full `Build()`
 - **High-throughput async `PathQueryPool`**: dynamic goal-based routing, work stealing, striped lock-free-read gate, and `ArrayPool`-backed `FindPathPooledAsync`
@@ -59,24 +59,24 @@ High-performance **2-level Hierarchical Pathfinding A\*** engine in pure C# for 
 Measured with **BenchmarkDotNet v0.16** on:
 - **CPU**: 11th Gen Intel Core i5-11260H @ 2.60 GHz, 6 physical / 12 logical cores, AVX2
 - **Runtime**: .NET 11.0.0, X64 RyuJIT x86-64-v4, Windows 11
-- **Config**: `entranceSpacing = 2`, `HeuristicWeightPercent = 100`, 2048×2048 grids
+- **Config**: `entranceSpacing = 2`, `HeuristicWeightPercent = 105`, 2048×2048 grids
 
 ### 1. Single-Thread Query Performance — `PathfindingBenchmark`, 2048×2048
 
 | Map | Weights | Route | Flat A* Mean | **HPA\* Mean** | Speedup | CostAvg% | CostMax% | Allocated |
 |---|---|---|---:|---:|---:|---:|---:|---:|
-| Random 20% Obs | Uniform `31` | Random Long | 175,178.3 µs | **259.9 µs** | **674×** | 1.400% | 3.186% | **0 B** |
-| Random 20% Obs | Uniform `1` | Random Long | 8,214.5 µs | **297.4 µs** | **27.6×** | 1.220% | 2.859% | **0 B** |
-| Random 20% Obs | Mixed `1..31` | Short 128 | 3,019.0 µs | **123.1 µs** | **24.5×** | 0.623% | 3.370% | **0 B** |
-| Random 20% Obs | Mixed `1..31` | Medium 512 | 25,818.7 µs | **406.2 µs** | **63.6×** | 0.632% | 1.615% | **0 B** |
-| Random 20% Obs | Mixed `1..31` | Same Goal, Warm | 203,459.5 µs | **613.2 µs** | **332×** | 0.670% | 1.637% | **0 B** |
-| Maze | Mixed `1..31` | Random Long | 116,114.4 µs | **1,491.8 µs** | **77.8×** | 0.180% | 0.771% | **0 B** |
-| Random 20% Obs | Mixed `1..31` | Random Long | 204,952.8 µs | **2,525.9 µs** | **81.1×** | 0.503% | 1.227% | **0 B** |
-| Empty | Mixed `1..31` | Random Long | 248,295.5 µs | **3,102.6 µs** | **80.0×** | 0.524% | 1.044% | **0 B** |
+| Random 20% Obs | Uniform `31` | Random Long | 164,009.8 µs | **218.7 µs** | **750×** | 1.400% | 3.186% | **0 B** |
+| Random 20% Obs | Uniform `1` | Random Long | 7,929.1 µs | **261.9 µs** | **30.3×** | 1.220% | 2.859% | **0 B** |
+| Random 20% Obs | Mixed `1..31` | Short 128 | 2,740.3 µs | **110.6 µs** | **24.8×** | 0.623% | 3.370% | **0 B** |
+| Random 20% Obs | Mixed `1..31` | Medium 512 | 23,564.5 µs | **355.4 µs** | **66.3×** | 0.632% | 1.615% | **0 B** |
+| Random 20% Obs | Mixed `1..31` | Same Goal, Warm | 191,372.0 µs | **541.2 µs** | **354×** | 0.670% | 1.637% | **0 B** |
+| Maze | Mixed `1..31` | Random Long | 107,793.4 µs | **1,283.9 µs** | **84.0×** | 0.180% | 0.771% | **0 B** |
+| Random 20% Obs | Mixed `1..31` | Random Long | 185,433.5 µs | **2,280.0 µs** | **81.3×** | 0.503% | 1.227% | **0 B** |
+| Empty | Mixed `1..31` | Random Long | 231,778.9 µs | **2,748.1 µs** | **84.3×** | 0.524% | 1.044% | **0 B** |
 
 > **About the Flat A\* baseline**: `FlatAStarEngine` is **not** a naive textbook implementation—it is a highly optimized, **0 B/query** flat-array A\* using preallocated primitive buffers, generation-stamped O(1) resets, and a bit-packed 64-bit binary heap without `Dictionary`, `HashSet`, or boxing.
 >
-> **Note on the Uniform `31` row**: `FlatAStarEngine` uses unscaled Manhattan distance rather than `minCost`-scaled Manhattan, so its `Uniform 31` time reflects unscaled A\*. Against a `minCost`-scaled Flat A\* comparable to the `Uniform 1` row at ~8.2 ms, HPA\*'s effective speedup on `Uniform 31` is roughly **~32×**.
+> **Note on the Uniform `31` row**: `FlatAStarEngine` uses unscaled Manhattan distance rather than `minCost`-scaled Manhattan, so its `Uniform 31` time reflects unscaled A\*. Against a `minCost`-scaled Flat A\* comparable to the `Uniform 1` row at ~7.9 ms, HPA\*'s effective speedup on `Uniform 31` is roughly **~36×**.
 >
 > `CostAvg%` and `CostMax%` measure percentage path-cost excess compared to the exact cost-optimal Flat A\* path, with `32/32` reachability agreement across all cases.
 
@@ -84,20 +84,20 @@ Measured with **BenchmarkDotNet v0.16** on:
 
 | Map | Operation | Mean | Single P50 | Single P95 | Allocated |
 |---|---|---:|---:|---:|---:|
-| Random 20% Obs | 1×1 cell cost edit / restore | **417.2 µs** | 376.8 µs | 966.5 µs | 4.90 KB |
-| Empty | 1×1 cell cost edit / restore | **500.9 µs** | 774.3 µs | 2,181.2 µs | 6.51 KB |
-| Random 20% Obs | 8×8 region cost edit / restore | **1,070.4 µs** | 1,089.7 µs | 1,883.1 µs | 9.33 KB |
-| Maze | 32×32 cluster block / restore | **952.2 µs** | 1,718.1 µs | 4,372.1 µs | 39.44 KB |
-| Random 20% Obs | 32×32 cluster block / restore | **2,481.8 µs** | 2,714.9 µs | 4,406.1 µs | 47.53 KB |
+| Random 20% Obs | 1×1 cell cost edit / restore | **435.2 µs** | 432.4 µs | 1,675.5 µs | 4.87 KB |
+| Empty | 1×1 cell cost edit / restore | **522.5 µs** | 557.0 µs | 2,140.4 µs | 6.48 KB |
+| Random 20% Obs | 8×8 region cost edit / restore | **1,072.2 µs** | 1,135.4 µs | 1,914.1 µs | 9.25 KB |
+| Maze | 32×32 cluster block / restore | **956.4 µs** | 1,658.7 µs | 2,855.0 µs | 39.47 KB |
+| Random 20% Obs | 32×32 cluster block / restore | **2,501.7 µs** | 2,473.9 µs | 4,053.4 µs | 47.43 KB |
 
 ### 3. Full Map Build — `BuildBenchmark`, Mixed `1..31`, `spacing = 2`
 
 | Map | Size | Mean | Median | Allocated |
 |---|---|---:|---:|---:|
-| Random 20% Obs | 1024×1024 | **259.1 ms** | 260.4 ms | 90.93 MB |
-| Maze | 2048×2048 | **331.5 ms** | 330.9 ms | 186.59 MB |
-| Random 20% Obs | 2048×2048 | **1,049.5 ms** | 1,050.3 ms | 374.87 MB |
-| Empty | 2048×2048 | **1,054.1 ms** | 1,074.9 ms | 371.14 MB |
+| Random 20% Obs | 1024×1024 | **234.6 ms** | 234.4 ms | 91.26 MB |
+| Maze | 2048×2048 | **272.7 ms** | 270.0 ms | 186.55 MB |
+| Random 20% Obs | 2048×2048 | **1,007.8 ms** | 1,004.7 ms | 375.32 MB |
+| Empty | 2048×2048 | **1,001.9 ms** | 999.4 ms | 370.96 MB |
 
 ### 4. Concurrent `PathQueryPool` Throughput — 2048×2048 Random Mixed `1..31`, Shuffled Arrival
 
