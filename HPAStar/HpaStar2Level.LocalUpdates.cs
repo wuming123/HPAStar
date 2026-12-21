@@ -36,22 +36,80 @@ public sealed partial class HpaStar2Level
     {
         int area = ctx.Area, count = _l1ChangedCellCount[old.Cid];
         // Changing uniform/weighted tie order would change otherwise equal flow fields.
-        if (old.IsOpenUniform || count == 0 || count > 8 || old.K != ctx.K || (area & 1) != 0 ||
-            old.UniformCost != ctx.T.UniformCost) return;
+        if (old.IsOpenUniform || count > 8 || (area & 1) != 0 || old.UniformCost != ctx.T.UniformCost) return;
+
+        // Case A: zero interior cell edits (neighbor cluster whose entrance set shifted).
+        // Reuse every surviving entrance's flow row and pairwise distances; newly added
+        // entrance rows are computed normally and fill reverse entries symmetrically in FinalizeFlow.
+        if (count == 0)
+        {
+            if (old.K == 0 || ctx.K == 0) return;
+            Span<sbyte> oldAtCell = stackalloc sbyte[area];
+            oldAtCell.Fill(-1);
+            int bw = ctx.Bw;
+            for (int oe = 0; oe < old.K; oe++)
+                oldAtCell[old.Ly[oe] * bw + old.Lx[oe]] = (sbyte)oe;
+
+            Span<sbyte> newToOld = stackalloc sbyte[ctx.K];
+            int reusedA = 0;
+            int rowBytes = area >> 1;
+            for (int e = 0; e < ctx.K; e++)
+            {
+                int oe = oldAtCell[ctx.T.Ly[e] * bw + ctx.T.Lx[e]];
+                newToOld[e] = (sbyte)oe;
+                if (oe < 0) continue;
+                ctx.ReuseRows[e] = true;
+                reusedA++;
+                old.NibbleFlowField.AsSpan((oe * area) >> 1, rowBytes)
+                    .CopyTo(ctx.T.NibbleFlowField.AsSpan((e * area) >> 1));
+            }
+            if (reusedA > 0)
+            {
+                for (int e = 0; e < ctx.K; e++)
+                {
+                    int oe = newToOld[e];
+                    if (oe < 0) continue;
+                    int dstRow = e * ctx.K, srcRow = oe * old.K;
+                    for (int j = 0; j < ctx.K; j++)
+                    {
+                        int oj = newToOld[j];
+                        if (oj >= 0) ctx.T.Dist[dstRow + j] = old.Dist[srcRow + oj];
+                    }
+                }
+                if (UpdatePhaseStats.Enabled) Interlocked.Add(ref UpdatePhaseStats.L1RowsReused, reusedA);
+            }
+            return;
+        }
+
+        // Case B: 1..8 changed cells (interior or border) with identical entrance coordinates.
+        if (old.K != ctx.K ||
+            !old.Lx.AsSpan(0, old.K).SequenceEqual(ctx.T.Lx.AsSpan(0, ctx.K)) ||
+            !old.Ly.AsSpan(0, old.K).SequenceEqual(ctx.T.Ly.AsSpan(0, ctx.K))) return;
+
         Span<int> changed = stackalloc int[8];
         int n = 0;
-        bool hasDecrease = false, hasBlocked = false;
+        bool hasDecrease = false, hasBlocked = false, touchesBorder = false;
+        int ctxBw = ctx.Bw, ctxBh = ctx.Bh;
         for (int c = 0; c < area; c++)
         {
             byte before = old.LocalCosts[c], after = ctx.LocalWalk[c];
             if (before == after) continue;
             if (n == 8) return;
-            int x = c % ctx.Bw, y = c / ctx.Bw;
-            if (x == 0 || x == ctx.Bw - 1 || y == 0 || y == ctx.Bh - 1) return;
+            int x = c % ctxBw, y = c / ctxBw;
+            if (x == 0 || x == ctxBw - 1 || y == 0 || y == ctxBh - 1) touchesBorder = true;
             if (before == 0 || (after != 0 && after < before)) hasDecrease = true;
             else if (after == 0) hasBlocked = true;
             changed[n++] = c;
         }
+
+        Span<byte> isEntrance = touchesBorder ? stackalloc byte[area] : default;
+        if (touchesBorder)
+        {
+            isEntrance.Clear();
+            for (int e = 0; e < ctx.K; e++)
+                isEntrance[ctx.T.Ly[e] * ctxBw + ctx.T.Lx[e]] = (byte)(e + 1);
+        }
+
         int reused = 0;
         for (int e = 0; e < ctx.K; e++)
         {
@@ -60,15 +118,16 @@ public sealed partial class HpaStar2Level
             if (hasDecrease)
             {
                 // When any cell decreased in cost or opened from a wall, a flow row is unchanged
-                // if every changed cell and its 4 neighbors were unreachable from this entrance.
+                // if every changed cell and its in-bounds 4 neighbors were unreachable from this entrance.
                 for (int i = 0; i < n; i++)
                 {
                     int c = changed[i];
+                    int x = c % ctxBw, y = c / ctxBw;
                     if (ReadFlowNibble(old.NibbleFlowField, row + c) != 0 ||
-                        ReadFlowNibble(old.NibbleFlowField, row + c - 1) != 0 ||
-                        ReadFlowNibble(old.NibbleFlowField, row + c + 1) != 0 ||
-                        ReadFlowNibble(old.NibbleFlowField, row + c - ctx.Bw) != 0 ||
-                        ReadFlowNibble(old.NibbleFlowField, row + c + ctx.Bw) != 0)
+                        (x > 0 && ReadFlowNibble(old.NibbleFlowField, row + c - 1) != 0) ||
+                        (x + 1 < ctxBw && ReadFlowNibble(old.NibbleFlowField, row + c + 1) != 0) ||
+                        (y > 0 && ReadFlowNibble(old.NibbleFlowField, row + c - ctxBw) != 0) ||
+                        (y + 1 < ctxBh && ReadFlowNibble(old.NibbleFlowField, row + c + ctxBw) != 0))
                     { affected = true; break; }
                 }
             }
@@ -77,10 +136,17 @@ public sealed partial class HpaStar2Level
                 for (int i = 0; i < n; i++)
                 {
                     int c = changed[i];
-                    if (ReadFlowNibble(old.NibbleFlowField, row + c - 1) == (int)Dir.Right + 1 ||
-                        ReadFlowNibble(old.NibbleFlowField, row + c + 1) == (int)Dir.Left + 1 ||
-                        ReadFlowNibble(old.NibbleFlowField, row + c - ctx.Bw) == (int)Dir.Down + 1 ||
-                        ReadFlowNibble(old.NibbleFlowField, row + c + ctx.Bw) == (int)Dir.Up + 1)
+                    if (touchesBorder)
+                    {
+                        byte ent = isEntrance[c];
+                        if (ent != 0 && ent != e + 1 && ReadFlowNibble(old.NibbleFlowField, row + c) != 0)
+                        { affected = true; break; }
+                    }
+                    int x = c % ctxBw, y = c / ctxBw;
+                    if ((x > 0 && ReadFlowNibble(old.NibbleFlowField, row + c - 1) == (int)Dir.Right + 1) ||
+                        (x + 1 < ctxBw && ReadFlowNibble(old.NibbleFlowField, row + c + 1) == (int)Dir.Left + 1) ||
+                        (y > 0 && ReadFlowNibble(old.NibbleFlowField, row + c - ctxBw) == (int)Dir.Down + 1) ||
+                        (y + 1 < ctxBh && ReadFlowNibble(old.NibbleFlowField, row + c + ctxBw) == (int)Dir.Up + 1))
                     { affected = true; break; }
                 }
             }
@@ -98,6 +164,7 @@ public sealed partial class HpaStar2Level
                 }
             }
             old.Dist.AsSpan(e * old.K, old.K).CopyTo(ctx.T.Dist.AsSpan(e * ctx.K));
+            ctx.T.Dist[e * ctx.K + e] = ctx.LocalWalk[ctx.T.Ly[e] * ctxBw + ctx.T.Lx[e]];
         }
         if (UpdatePhaseStats.Enabled) Interlocked.Add(ref UpdatePhaseStats.L1RowsReused, reused);
     }

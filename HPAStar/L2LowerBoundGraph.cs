@@ -11,7 +11,12 @@ namespace HPAStar;
 internal sealed class L2LowerBoundGraph
 {
     private readonly int _shift, _segments, _groups;
-    private readonly bool[] _dirty;
+    private const byte DirtyInternal = 1;
+    private const byte DirtySelfBoundary = 2;
+    private const byte DirtyEntrances = 4;
+    private const byte DirtyAll = DirtyInternal | DirtySelfBoundary | DirtyEntrances;
+    private readonly byte[] _dirty;
+    private readonly byte[] _workFlags;
     private readonly int[] _affectedBuffer;
     private bool _reverseDirty = true;
     private readonly BuildScratch _serialScratch;
@@ -20,12 +25,14 @@ internal sealed class L2LowerBoundGraph
     private sealed class BuildScratch
     {
         internal readonly int[] Matrix;
+        internal readonly ushort[] NarrowMatrix;
         internal ushort[] WitnessScratch = [], WitnessTranspose = [];
         internal readonly EdgeBlock BoundaryScratch;
 
         internal BuildScratch(L2LowerBoundGraph graph)
         {
             Matrix = new int[graph._groups * graph._groups];
+            NarrowMatrix = new ushort[graph._groups * graph._groups];
             BoundaryScratch = new EdgeBlock(graph._groups);
         }
 
@@ -106,17 +113,27 @@ internal sealed class L2LowerBoundGraph
         Blocks = new ClusterBlock[clusterCount];
         for (int i = 0; i < clusterCount; i++) Blocks[i] = new ClusterBlock(_groups);
         _serialScratch = new BuildScratch(this);
-        _dirty = new bool[clusterCount];
+        _dirty = new byte[clusterCount];
+        _workFlags = new byte[clusterCount];
         _affectedBuffer = new int[clusterCount];
-        Array.Fill(_dirty, true);
+        Array.Fill(_dirty, DirtyAll);
     }
 
     internal bool IsDirty => Volatile.Read(ref _reverseDirty);
 
-    internal void Invalidate(int cid)
+    internal void Invalidate(int cid) =>
+        Invalidate(cid, internalChanged: true, boundaryChanged: true, entrancesChanged: true);
+
+    internal void Invalidate(int cid, bool internalChanged, bool boundaryChanged, bool entrancesChanged)
     {
+        byte flags = 0;
+        if (internalChanged) flags |= DirtyInternal;
+        if (boundaryChanged) flags |= DirtySelfBoundary;
+        if (entrancesChanged) flags |= DirtyEntrances;
+        if (flags == 0) return;
         Revision++;
-        _dirty[cid] = true; Volatile.Write(ref _reverseDirty, true);
+        _dirty[cid] |= flags;
+        Volatile.Write(ref _reverseDirty, true);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -133,7 +150,7 @@ internal sealed class L2LowerBoundGraph
         // Publish every changed mapping before rebuilding any incident boundary.
         for (int cid = 0; cid < clusterCount; cid++)
         {
-            if (!_dirty[cid]) continue;
+            if ((_dirty[cid] & DirtyEntrances) == 0) continue;
             var sc = h.L2Tables[cid];
             int nodeBase = cid * 512, groupBase = cid * _groups;
             for (int e = 0; e < sc.K; e++)
@@ -142,19 +159,22 @@ internal sealed class L2LowerBoundGraph
                 int offset = (side & 1) == 0 ? sc.Gx[e] - sc.X0 : sc.Gy[e] - sc.Y0;
                 NodeGroup[nodeBase + e] = checked((ushort)(groupBase + side * _segments + (offset >> _shift)));
             }
+            _workFlags[cid] |= DirtySelfBoundary;
+            for (int side = 0; side < 4; side++)
+            {
+                int neighbour = h.NeighborCid2(cid, (Side)side);
+                if (neighbour >= 0) _workFlags[neighbour] |= DirtySelfBoundary;
+            }
         }
 
         int affectedCount = 0;
         var affected = _affectedBuffer;
         for (int cid = 0; cid < clusterCount; cid++)
         {
-            bool changed = _dirty[cid];
-            for (int side = 0; side < 4 && !changed; side++)
-            {
-                int neighbour = h.NeighborCid2(cid, (Side)side);
-                if (neighbour >= 0 && _dirty[neighbour]) changed = true;
-            }
-            if (changed) affected[affectedCount++] = cid;
+            byte flags = (byte)(_dirty[cid] | _workFlags[cid]);
+            _workFlags[cid] = flags;
+            if ((flags & (DirtyInternal | DirtySelfBoundary)) != 0)
+                affected[affectedCount++] = cid;
         }
 
         if (affectedCount >= 8 && h.ParallelExecutor.ConcurrencyLevel > 1)
@@ -164,6 +184,7 @@ internal sealed class L2LowerBoundGraph
                 RebuildCluster(affected[i], h, _serialScratch);
 
         Array.Clear(_dirty);
+        Array.Clear(_workFlags);
         Volatile.Write(ref _reverseDirty, false);
     }
 
@@ -190,13 +211,188 @@ internal sealed class L2LowerBoundGraph
 
     private void RebuildCluster(int cid, HpaStar2Level h, BuildScratch scratch)
     {
-        if (_dirty[cid])
+        byte flags = _workFlags[cid];
+        if ((flags & DirtyInternal) != 0)
+            RebuildInternalCluster(cid, h, scratch);
+        if ((flags & DirtySelfBoundary) != 0)
+            RebuildReverseBlock(cid, h, scratch.BoundaryScratch);
+    }
+
+    private void RebuildInternalCluster(int cid, HpaStar2Level h, BuildScratch scratch)
+    {
+        var narrow = scratch.NarrowMatrix;
+        Array.Fill(narrow, ushort.MaxValue);
+        Span<byte> present = stackalloc byte[_groups];
+        present.Clear();
+        var sc = h.L2Tables[cid];
+        int nodeBase = cid * 512, groupBase = cid * _groups;
+        bool fitsNarrow = true;
+        for (int i = 0; i < sc.K && fitsNarrow; i++)
         {
-            Array.Fill(scratch.Matrix, int.MaxValue);
-            BuildMatrix(cid, h, scratch);
-            RebuildInternalBlock(cid, scratch.Matrix);
+            int a = NodeGroup[nodeBase + i] - groupBase;
+            present[a] = 1;
+            for (int edge = sc.AdjOffset[i]; edge < sc.AdjOffset[i + 1]; edge++)
+            {
+                sc.ReadAdjacencyEdge(edge, out int target, out int weight);
+                if (weight >= ushort.MaxValue)
+                {
+                    fitsNarrow = false;
+                    break;
+                }
+                int b = NodeGroup[nodeBase + target] - groupBase;
+                if (a == b) continue;
+                int index = b * _groups + a;
+                if (weight < narrow[index]) narrow[index] = (ushort)weight;
+            }
         }
-        RebuildReverseBlock(cid, h, scratch.BoundaryScratch);
+        if (fitsNarrow && TryClosePresentNarrow(narrow, present))
+        {
+            PublishDenseNarrow(cid, narrow, present);
+            return;
+        }
+
+        Array.Fill(scratch.Matrix, int.MaxValue);
+        BuildMatrix(cid, h, scratch);
+        RebuildInternalBlock(cid, scratch.Matrix);
+    }
+
+    private bool TryClosePresentNarrow(ushort[] matrix, ReadOnlySpan<byte> present)
+    {
+        Span<int> active = stackalloc int[_groups];
+        int count = 0;
+        for (int group = 0; group < _groups; group++)
+            if (present[group] != 0) active[count++] = group;
+        if (count < 3) return true;
+
+        int n = _groups;
+        ref ushort uRef = ref MemoryMarshal.GetArrayDataReference(matrix);
+        for (int i = 0; i < n; i++) Unsafe.Add(ref uRef, i * n + i) = 0;
+
+        bool useAvx2 = Avx2.IsSupported && n >= 16;
+        var vInf = Vector256.Create(ushort.MaxValue);
+        for (int ki = 0; ki < count; ki++)
+        {
+            int k = active[ki];
+            int kRow = k * n;
+            int maxKRow;
+            if (useAvx2)
+            {
+                var vMax = Vector256<ushort>.Zero;
+                for (int a = 0; a < n; a += 16)
+                {
+                    var v = Vector256.LoadUnsafe(ref uRef, (nuint)(kRow + a));
+                    var finite = Vector256.AndNot(v, Vector256.Equals(v, vInf));
+                    vMax = Avx2.Max(vMax, finite);
+                }
+                var m8 = Vector128.Max(vMax.GetLower(), vMax.GetUpper());
+                m8 = Vector128.Max(m8, Sse2.ShiftRightLogical128BitLane(m8, 8));
+                m8 = Vector128.Max(m8, Sse2.ShiftRightLogical128BitLane(m8, 4));
+                m8 = Vector128.Max(m8, Sse2.ShiftRightLogical128BitLane(m8, 2));
+                maxKRow = m8.ToScalar();
+            }
+            else
+            {
+                maxKRow = 0;
+                for (int a = 0; a < n; a++)
+                {
+                    ushort val = Unsafe.Add(ref uRef, kRow + a);
+                    if (val != ushort.MaxValue && val > maxKRow) maxKRow = val;
+                }
+            }
+
+            for (int bi = 0; bi < count; bi++)
+            {
+                int b = active[bi];
+                if (b == k) continue;
+                int bRow = b * n;
+                ushort dbk = Unsafe.Add(ref uRef, bRow + k);
+                if (dbk == ushort.MaxValue) continue;
+                if (dbk + maxKRow >= ushort.MaxValue) return false;
+                if (useAvx2)
+                {
+                    var vDbk = Vector256.Create(dbk);
+                    for (int a = 0; a < n; a += 16)
+                    {
+                        var vCur = Vector256.LoadUnsafe(ref uRef, (nuint)(bRow + a));
+                        var vVia = Avx2.AddSaturate(vDbk, Vector256.LoadUnsafe(ref uRef, (nuint)(kRow + a)));
+                        Vector256.StoreUnsafe(Avx2.Min(vCur, vVia), ref uRef, (nuint)(bRow + a));
+                    }
+                }
+                else
+                {
+                    for (int a = 0; a < n; a++)
+                    {
+                        ushort dka = Unsafe.Add(ref uRef, kRow + a);
+                        if (dka == ushort.MaxValue) continue;
+                        ushort via = (ushort)(dbk + dka);
+                        ref ushort cur = ref Unsafe.Add(ref uRef, bRow + a);
+                        if (via < cur) cur = via;
+                    }
+                }
+            }
+        }
+
+        for (int i = 0; i < n; i++) Unsafe.Add(ref uRef, i * n + i) = ushort.MaxValue;
+        return true;
+    }
+
+    private void PublishDenseNarrow(int cid, ushort[] narrow, ReadOnlySpan<byte> present)
+    {
+        int n = _groups;
+        ulong nonEmptyLow = 0, nonEmptyHigh = 0;
+        ref ushort srcRef = ref MemoryMarshal.GetArrayDataReference(narrow);
+        bool useVec = Vector256.IsHardwareAccelerated && n >= 16;
+        var vInf = Vector256.Create(ushort.MaxValue);
+        for (int b = 0; b < n; b++)
+        {
+            if (present[b] == 0) continue;
+            int bRow = b * n;
+            bool nonEmpty = false;
+            if (useVec)
+            {
+                for (int a = 0; a < n; a += 16)
+                {
+                    if (Vector256.LoadUnsafe(ref srcRef, (nuint)(bRow + a)) != vInf)
+                    {
+                        nonEmpty = true;
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                for (int a = 0; a < n; a++)
+                {
+                    if (Unsafe.Add(ref srcRef, bRow + a) != ushort.MaxValue)
+                    {
+                        nonEmpty = true;
+                        break;
+                    }
+                }
+            }
+            if (!nonEmpty) continue;
+            if (b < 64) nonEmptyLow |= 1UL << b;
+            else nonEmptyHigh |= 1UL << (b - 64);
+        }
+
+        var block = Blocks[cid].Internal;
+        block.NonEmptyRowsLow = nonEmptyLow;
+        block.NonEmptyRowsHigh = nonEmptyHigh;
+        block.PackedInternal = Array.Empty<uint>();
+        block.Target = Array.Empty<ushort>();
+        block.Weight = Array.Empty<int>();
+        Array.Clear(block.Offset);
+        block.DenseInternalWide = Array.Empty<int>();
+
+        if ((nonEmptyLow | nonEmptyHigh) == 0)
+        {
+            block.DenseInternal = Array.Empty<ushort>();
+            return;
+        }
+
+        int total = n * n;
+        if (block.DenseInternal.Length < total) block.DenseInternal = GC.AllocateUninitializedArray<ushort>(total);
+        narrow.AsSpan(0, total).CopyTo(block.DenseInternal);
     }
 
     private void BuildMatrix(int cid, HpaStar2Level h, BuildScratch scratch)

@@ -44,9 +44,9 @@
 
 - **不均匀权重四向网格**：`0` 表示障碍，`1..31` 表示通行代价；内部自动在单位代价 BFS、均匀权缩放与加权 Dial 桶队列之间切换。
 - **两层层次抽象**：`32×32` L1 簇聚合为 `128×128` L2 超簇。
-  - **L1**：4-bit nibble 紧凑流场、开放均匀簇解析快路径，以及簇内增权/放障碍/不可达区编辑时的未受影响流场行复用。
-  - **L2**：32-bit 压缩 CSR 邻接表、紧凑 `ushort` 距离矩阵并在超过 `65535` 时自动无损升宽为 `int`、AVX2 向量化松弛含满连通超簇行无 `vpgatherdd` 连续加载路径，以及带分块转置预取的增量行修复。
-- **可采纳商图下界启发式**：在 `1..31` 宽跨度混合权重下自动启用，无需维护难以增量更新的 ALT 地标即可将 2048×2048 长距离查询提速 **2.5× – 3×**，且支持按脏超簇局部增量更新与跨查询同目标缓存复用。
+  - **L1**：4-bit nibble 紧凑流场、开放均匀簇解析快路径、Dial 桶队列 32-bit `slotMask` O(1) 跳过空桶，以及扩展的未受影响流场行复用（覆盖未受影响邻居簇及入口坐标未变的小范围边界编辑）。
+  - **L2**：32-bit 压缩 CSR 邻接表、紧凑 `ushort` 距离矩阵（并行热路径无锁直写 disjoint 列，超过 `65535` 时延后至屏障后统一无损升宽为 `int`）、AVX2 向量化松弛含满连通超簇行无 `vpgatherdd` 连续加载路径、支持最多 5 个变更 L1 簇的多簇重映射增量行修复（含分块转置预取），以及仅扫描实际变更行的分块单遍原地 CSR 修补。
+- **可采纳商图下界启发式**：在 `1..31` 宽跨度混合权重下自动启用，无需维护难以增量更新的 ALT 地标即可将 2048×2048 长距离查询提速 **2.5× – 3×**。采用 16 路 AVX2 `ushort` 窄矩阵传递闭包（`ClosePresent`，溢出时精确回退宽矩阵）与三路分离脏标记（内部/边界/入口），保留每超簇 128 组（`LowerBoundGroupShift = 2`）及跨查询同目标缓存复用。
 - **局部组压缩全局连通分量**：以超簇 `LocalGroup` 粒度构建并查集，配合连续边界位图摘要与脏超簇按需回写，实现 O(1) 不可达秒拒与极速拓扑更新。
 - **可插拔并行执行与异步查询池**：
   - `IHpaParallelExecutor` 可无缝接入自定义线程池、Unity/Godot Job System 或 `SerialHpaParallelExecutor`。
@@ -84,11 +84,11 @@
 
 | 地图 | 编辑操作 | 均值 | 单次 P50 | 单次 P95 | 堆分配 |
 |---|---|---:|---:|---:|---:|
-| 随机障碍 20% | 1×1 单格权重修改/恢复 | **547.2 µs** | 398.3 µs | 1,446.1 µs | 4.84 KB |
-| 空地图 | 1×1 单格权重修改/恢复 | **732.0 µs** | 679.9 µs | 2,468.5 µs | 6.54 KB |
-| 随机障碍 20% | 8×8 区域权重修改/恢复 | **2,027.2 µs** | 2,151.9 µs | 3,015.2 µs | 9.58 KB |
-| 迷宫 | 32×32 按簇对齐封闭/恢复 | **1,375.8 µs** | 1,302.4 µs | 2,308.2 µs | 41.89 KB |
-| 随机障碍 20% | 32×32 按簇对齐封闭/恢复 | **3,189.8 µs** | 3,299.6 µs | 5,479.1 µs | 49.87 KB |
+| 随机障碍 20% | 1×1 单格权重修改/恢复 | **417.2 µs** | 376.8 µs | 966.5 µs | 4.90 KB |
+| 空地图 | 1×1 单格权重修改/恢复 | **500.9 µs** | 774.3 µs | 2,181.2 µs | 6.51 KB |
+| 随机障碍 20% | 8×8 区域权重修改/恢复 | **1,070.4 µs** | 1,089.7 µs | 1,883.1 µs | 9.33 KB |
+| 迷宫 | 32×32 按簇对齐封闭/恢复 | **952.2 µs** | 1,718.1 µs | 4,372.1 µs | 39.44 KB |
+| 随机障碍 20% | 32×32 按簇对齐封闭/恢复 | **2,481.8 µs** | 2,714.9 µs | 4,406.1 µs | 47.53 KB |
 
 ### 3. 全量构建耗时与内存 — `BuildBenchmark`，混合权重 `1..31`，`spacing = 2`
 
@@ -199,17 +199,17 @@ var engine = new HpaStar2Level(
   walk[0..31] — 四向 2D 权重网格，最高 2048×2048
        │
        ├──► L1 簇 — 32×32
-       │      • 边界入口覆盖 + 4-bit nibble 紧凑流场：Dial / BFS / 开放均匀快路径
-       │      • 簇内编辑时未受影响入口流场行直接复用
+       │      • 边界入口覆盖 + 4-bit nibble 紧凑流场：Dial (slotMask) / BFS / 开放均匀快路径
+       │      • 扩展流场行复用：覆盖邻居簇与入口坐标未变的边界编辑
        │
        ├──► L2 超簇 — 128×128 = 4×4 L1
-       │      • 32-bit 压缩 CSR 邻接表 + 紧凑 ushort / 自动升宽 int 距离矩阵
-       │      • 原地增量行修复：分块转置预取 + 未变行零回写
+       │      • 32-bit 压缩 CSR + 无锁紧凑 ushort / 延后升宽 int 距离矩阵
+       │      • 多簇重映射增量行修复 + 分块单遍变更行 CSR 修补
        │      • LocalGroup 压缩并查集 + 连续边界位图摘要
        │
        ├──► 商图下界启发式 — 仅混合权重自动启用
-       │      • 簇内度量闭包密矩阵 + AVX2 向量松弛 + 基数堆反向搜索
-       │      • 同目标多查询直接复用已预热下界
+       │      • 16 路 AVX2 ushort ClosePresent（精确溢出回退），每超簇 128 组 (shift=2)
+       │      • 三路分离脏标记（内部/边界/入口）+ 基数堆反向搜索
        │
        └──► 查询与并发层
               • QueryContext2Level：稳态 0 B/query + 融合拐点 L 型平滑
@@ -223,7 +223,8 @@ var engine = new HpaStar2Level(
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `entranceSpacing` | `0` 或 `2` | 调大到 `4` 或 `8` 可将内存与构建/更新耗时降为 1/2~1/4，代价是路径误差略增。 |
-| `QueryContext2Level.HeuristicWeightPercent` | `100` | `100` 为严格可采纳；设为 `105–115` 可用极小最优度换取更快的混合权重搜索。 |
+| `QueryContext2Level.HeuristicWeightPercent` | `105` | `100` 为严格可采纳；`105–115` 可用极小最优度换取更快的混合权重搜索。 |
+| `EntranceCoverOptions.SparseL2` | 默认关闭（`new EntranceCoverOptions()`） | 可选的 L2 边界入口稀疏化 preset，以极小路径代价偏差换取更低的 L2 内存与构建/更新耗时。 |
 | `HpaStar2Level.EnableLowerBoundHeuristic` | `true` | 若业务以高频编辑为主且权差不大，可关闭以跳过下界图维护。 |
 | `PathStorageOptions.L2SpareBudgetBytes` | `64 MiB` | 控制增量更新池化保留的备用 L2 表内存上限，可随时调用 `TrimTableStorage()` 释放。 |
 | `PathQueryPoolOptions.EnableGoalAffinity` | `true` | 开启目标路由，将同终点请求派发到已预热 Worker 以复用下界缓存；若查询终点几乎全随机且要求严格 FIFO，可设为 `false`。 |
@@ -245,6 +246,9 @@ dotnet run --project HPAStar.Tests -c Release --no-build -- heuristictest
 dotnet run --project HPAStar.Tests -c Release --no-build -- incrementalopttest
 dotnet run --project HPAStar.Tests -c Release --no-build -- storagetest
 dotnet run --project HPAStar.Tests -c Release --no-build -- asyncpooltest
+dotnet run --project HPAStar.Tests -c Release --no-build -- covertest
+dotnet run --project HPAStar.Tests -c Release --no-build -- localopttest
+dotnet run --project HPAStar.Tests -c Release --no-build -- opt124test
 dotnet run --project HPAStar.Tests -c Release --no-build -- regression
 dotnet run --project HPAStar.Tests -c Release --no-build -- flowxref
 

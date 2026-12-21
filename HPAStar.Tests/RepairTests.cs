@@ -187,7 +187,8 @@ internal static class RepairTests
 
             var rebuilt = new HpaStar2Level((byte[])map.Clone(), size, size, 2);
             rebuilt.Build();
-            DifferentialUpdateTest.CompareAll(engine, rebuilt, "Cross-boundary rebuild", compareParents: true);
+            DifferentialUpdateTest.CompareAll(engine, rebuilt, "Cross-boundary rebuild", compareParents: false);
+            CheckParents(engine);
         }
         Console.WriteLine("Cross-boundary rebuild and restore: exact distances and parents PASS");
     }

@@ -234,7 +234,7 @@ public sealed partial class HpaStar2Level
         if (t.LocalDirections.Length < area) t.LocalDirections = new byte[area];
         localWalk.AsSpan(0, area).CopyTo(t.LocalCosts);
         validDirs.AsSpan(0, area).CopyTo(t.LocalDirections);
-        if (_dirtyL1[t.Cid] == 1 && !t.IsOpenUniform) ReuseUnaffectedL1Rows(ctx, L1Tables[t.Cid]);
+        if (_dirtyL1[t.Cid] != 0 && !t.IsOpenUniform) ReuseUnaffectedL1Rows(ctx, L1Tables[t.Cid]);
         return ctx;
     }
 
@@ -387,7 +387,11 @@ public sealed partial class HpaStar2Level
                 int rootJ = t.Ly[j] * bw + t.Lx[j];
                 ushort dj = ctx.Scratch[e * area + rootJ];
                 if (dj != ushort.MaxValue)
+                {
                     dist[e * k + j] = dj;
+                    if (ctx.ReuseRows[j] && dist[j * k + e] == ushort.MaxValue)
+                        dist[j * k + e] = (ushort)(dj + ctx.LocalWalk[root] - ctx.LocalWalk[rootJ]);
+                }
             }
         }
 
@@ -466,31 +470,41 @@ public sealed partial class HpaStar2Level
         wordMasks.Clear();
         buckets[root >> 6] = 1UL << (root & 63);
         wordMasks[0] = 1U << (root >> 6);
+        uint slotMask = 1U;
         int count = 1, distance = 0;
         ref ushort distances = ref ctx.Scratch[scratchOffset];
         while (count != 0)
         {
             int slot = distance & 31;
-            while (wordMasks[slot] == 0) { distance++; slot = distance & 31; }
+            if (wordMasks[slot] == 0)
+            {
+                distance += BitOperations.TrailingZeroCount(BitOperations.RotateRight(slotMask, slot));
+                slot = distance & 31;
+            }
             int word = BitOperations.TrailingZeroCount(wordMasks[slot]);
             int offset = slot * Words + word;
             ulong bits = buckets[offset];
             int u = word * 64 + BitOperations.TrailingZeroCount(bits);
             bits &= bits - 1;
             buckets[offset] = bits;
-            if (bits == 0) wordMasks[slot] &= ~(1U << word);
+            if (bits == 0)
+            {
+                uint wm = wordMasks[slot] & ~(1U << word);
+                wordMasks[slot] = wm;
+                if (wm == 0) slotMask &= ~(1U << slot);
+            }
             count--;
             byte mask = ctx.ValidDirs[u];
-            if ((mask & 1) != 0) RelaxDial(ctx, rowBase, distance, u + 1, Dir.Left, ref distances, buckets, wordMasks, ref count);
-            if ((mask & 2) != 0) RelaxDial(ctx, rowBase, distance, u - 1, Dir.Right, ref distances, buckets, wordMasks, ref count);
-            if ((mask & 4) != 0) RelaxDial(ctx, rowBase, distance, u + ctx.Bw, Dir.Up, ref distances, buckets, wordMasks, ref count);
-            if ((mask & 8) != 0) RelaxDial(ctx, rowBase, distance, u - ctx.Bw, Dir.Down, ref distances, buckets, wordMasks, ref count);
+            if ((mask & 1) != 0) RelaxDial(ctx, rowBase, distance, u + 1, Dir.Left, ref distances, buckets, wordMasks, ref slotMask, ref count);
+            if ((mask & 2) != 0) RelaxDial(ctx, rowBase, distance, u - 1, Dir.Right, ref distances, buckets, wordMasks, ref slotMask, ref count);
+            if ((mask & 4) != 0) RelaxDial(ctx, rowBase, distance, u + ctx.Bw, Dir.Up, ref distances, buckets, wordMasks, ref slotMask, ref count);
+            if ((mask & 8) != 0) RelaxDial(ctx, rowBase, distance, u - ctx.Bw, Dir.Down, ref distances, buckets, wordMasks, ref slotMask, ref count);
         }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void RelaxDial(L1FlowCtx ctx, int rowBase, int du, int v, Dir direction,
-        ref ushort distances, Span<ulong> buckets, Span<uint> wordMasks, ref int count)
+        ref ushort distances, Span<ulong> buckets, Span<uint> wordMasks, ref uint slotMask, ref int count)
     {
         // All edges entering v pay the same cost. The first predecessor popped in
         // distance order already gives v its final distance and tie-breaking parent.
@@ -502,6 +516,7 @@ public sealed partial class HpaStar2Level
         int newSlot = next & 31;
         buckets[newSlot * 16 + word] |= bit;
         wordMasks[newSlot] |= 1U << word;
+        slotMask |= 1U << newSlot;
         count++;
         old = (ushort)next; // <= 1023 * 31 in a 32x32 cluster
         WriteNibble(ctx.T.NibbleFlowField, rowBase + v, (byte)((int)direction + 1));

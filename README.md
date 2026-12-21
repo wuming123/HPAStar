@@ -44,9 +44,9 @@ High-performance **2-level Hierarchical Pathfinding A\*** engine in pure C# for 
 
 - **Weighted 4-Way 2D Grids**: `0` = impassable obstacle, `1..31` = traversal cost; automatically adapts between unit-cost BFS, uniform-cost scaling, and weighted Dial bucket queues.
 - **2-Level Hierarchy**: `32×32` L1 clusters aggregated into `128×128` L2 superclusters.
-  - **L1**: Compact 4-bit nibble flow fields, open-uniform fast paths, and unaffected flow-row reuse on interior cost increases, obstacle placements, and disconnected edits.
-  - **L2**: Packed 32-bit CSR adjacency, compact `ushort` distance tables with automatic `int` promotion beyond `65535`, AVX2 SIMD relaxation with gather-free contiguous full-row paths, and incremental Dijkstra row repair with blocked-transpose prefetching.
-- **Admissible Quotient Lower-Bound Heuristic**: Automatically activates on wide mixed-weight terrains where Manhattan × `minCost` underestimates heavily—cutting 2048×2048 mixed-weight queries by **2.5× – 3×** without ALT landmarks, while preserving fast local incremental invalidation.
+  - **L1**: Compact 4-bit nibble flow fields, open-uniform fast paths, 32-bit `slotMask` O(1) empty-bucket skipping in Dial queues, and expanded unaffected flow-row reuse covering unaffected neighbor clusters and small border-touching edits when entrance coordinates stay unchanged.
+  - **L2**: Packed 32-bit CSR adjacency, compact `ushort` distance tables with lock-free parallel column writebacks and deferred `int` promotion beyond `65535`, AVX2 SIMD relaxation with gather-free contiguous full-row paths, multi-cluster remapped incremental Dijkstra row repair (up to 5 changed L1 clusters) with blocked-transpose prefetching, and tiled single-pass in-place CSR patching limited to actually-changed rows.
+- **Admissible Quotient Lower-Bound Heuristic**: Automatically activates on wide mixed-weight terrains where Manhattan × `minCost` underestimates heavily—cutting 2048×2048 mixed-weight queries by **2.5× – 3×** without ALT landmarks. Uses 16-lane AVX2 `ushort` narrow transitive closure (`ClosePresent`) with exact wide overflow fallback and 3-way dirty invalidation flags (separating internal, boundary, and entrance changes), retaining 128 groups per supercluster (`LowerBoundGroupShift = 2`).
 - **Compressed Global Connectivity**: `LocalGroup`-level Union-Find with bitmask border summaries and dirty-only writeback proves unreachability in O(1) without searching.
 - **Pluggable Parallelism & Async Pool**:
   - `IHpaParallelExecutor` supports custom schedulers, Unity/Godot job systems, `TaskScheduler`, or `SerialHpaParallelExecutor`.
@@ -84,11 +84,11 @@ Measured with **BenchmarkDotNet v0.16** on:
 
 | Map | Operation | Mean | Single P50 | Single P95 | Allocated |
 |---|---|---:|---:|---:|---:|
-| Random 20% Obs | 1×1 cell cost edit / restore | **547.2 µs** | 398.3 µs | 1,446.1 µs | 4.84 KB |
-| Empty | 1×1 cell cost edit / restore | **732.0 µs** | 679.9 µs | 2,468.5 µs | 6.54 KB |
-| Random 20% Obs | 8×8 region cost edit / restore | **2,027.2 µs** | 2,151.9 µs | 3,015.2 µs | 9.58 KB |
-| Maze | 32×32 cluster block / restore | **1,375.8 µs** | 1,302.4 µs | 2,308.2 µs | 41.89 KB |
-| Random 20% Obs | 32×32 cluster block / restore | **3,189.8 µs** | 3,299.6 µs | 5,479.1 µs | 49.87 KB |
+| Random 20% Obs | 1×1 cell cost edit / restore | **417.2 µs** | 376.8 µs | 966.5 µs | 4.90 KB |
+| Empty | 1×1 cell cost edit / restore | **500.9 µs** | 774.3 µs | 2,181.2 µs | 6.51 KB |
+| Random 20% Obs | 8×8 region cost edit / restore | **1,070.4 µs** | 1,089.7 µs | 1,883.1 µs | 9.33 KB |
+| Maze | 32×32 cluster block / restore | **952.2 µs** | 1,718.1 µs | 4,372.1 µs | 39.44 KB |
+| Random 20% Obs | 32×32 cluster block / restore | **2,481.8 µs** | 2,714.9 µs | 4,406.1 µs | 47.53 KB |
 
 ### 3. Full Map Build — `BuildBenchmark`, Mixed `1..31`, `spacing = 2`
 
@@ -201,17 +201,17 @@ var engine = new HpaStar2Level(
   walk[0..31] — 4-way 2D grid, up to 2048×2048
        │
        ├──► L1 Clusters — 32×32
-       │      • Entrance cover & 4-bit nibble flow fields: Dial / BFS / Open-Uniform
-       │      • Row-level incremental reuse on interior edits
+       │      • Entrance cover & 4-bit nibble flow fields: Dial (slotMask) / BFS / Open-Uniform
+       │      • Expanded row-level reuse across neighbor clusters & unchanged-entrance edits
        │
        ├──► L2 Superclusters — 128×128 = 4×4 L1
-       │      • Packed 32-bit CSR adjacency + compact ushort/int distance matrices
-       │      • Incremental Dijkstra row repair with blocked-transpose preload
+       │      • Packed 32-bit CSR + lock-free compact ushort/int distance matrices
+       │      • Multi-cluster remapped row repair + tiled changed-row CSR patching
        │      • LocalGroup-compressed Union-Find with bitmask border summary
        │
        ├──► Quotient Lower-Bound Graph — mixed weights only
-       │      • Metric-closed dense AVX2 blocks, 128 groups per supercluster
-       │      • Radix-heap reverse search with goal-cache reuse across queries
+       │      • 16-lane AVX2 ushort ClosePresent with exact fallback, 128 groups/sc (shift=2)
+       │      • 3-way dirty flags (internal / boundary / entrances) + radix-heap reverse search
        │
        └──► Query & Concurrency Layer
               • QueryContext2Level: 0 B/query sync search + fused turn-based L-smoothing
@@ -225,7 +225,8 @@ var engine = new HpaStar2Level(
 | Knob | Default | Effect |
 |---|---|---|
 | `entranceSpacing` | `0` or `2` | Larger spacing like `4` or `8` cuts memory and build/update time by 2×–4× at a small cost to optimality. |
-| `QueryContext2Level.HeuristicWeightPercent` | `100` | `100` is strictly admissible; `105–115` trades a tiny optimality margin for faster weighted searches. |
+| `QueryContext2Level.HeuristicWeightPercent` | `105` | `100` is strictly admissible; `105–115` trades a tiny optimality margin for faster mixed-weight searches. |
+| `EntranceCoverOptions.SparseL2` | Disabled (`new EntranceCoverOptions()`) | Opt-in L2 boundary entrance thinning that reduces L2 memory and build/update cost at a small optimality trade-off. |
 | `HpaStar2Level.EnableLowerBoundHeuristic` | `true` | Disable on edit-heavy near-uniform maps to skip lower-bound maintenance. |
 | `PathStorageOptions.L2SpareBudgetBytes` | `64 MiB` | Caps pooled spare L2 tables retained for zero-GC table swaps during updates; call `TrimTableStorage()` to free spares. |
 | `PathQueryPoolOptions.EnableGoalAffinity` | `true` | Enables goal-based routing so queries sharing a goal reuse warmed worker caches with idle work-stealing; set `false` for purely random unique goals or strict FIFO order. |
@@ -247,6 +248,9 @@ dotnet run --project HPAStar.Tests -c Release --no-build -- heuristictest
 dotnet run --project HPAStar.Tests -c Release --no-build -- incrementalopttest
 dotnet run --project HPAStar.Tests -c Release --no-build -- storagetest
 dotnet run --project HPAStar.Tests -c Release --no-build -- asyncpooltest
+dotnet run --project HPAStar.Tests -c Release --no-build -- covertest
+dotnet run --project HPAStar.Tests -c Release --no-build -- localopttest
+dotnet run --project HPAStar.Tests -c Release --no-build -- opt124test
 dotnet run --project HPAStar.Tests -c Release --no-build -- regression
 dotnet run --project HPAStar.Tests -c Release --no-build -- flowxref
 

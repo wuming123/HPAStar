@@ -61,21 +61,31 @@ public sealed partial class QueryContext2Level
         Span<ulong> buckets = stackalloc ulong[512]; buckets.Clear();
         Span<uint> masks = stackalloc uint[32]; masks.Clear();
         distance[cell] = 0; buckets[cell >> 6] = 1UL << (cell & 63); masks[0] = 1u << (cell >> 6);
+        uint slotMask = 1u;
         int pending = 1, current = 0;
         while (pending > 0)
         {
             int slot = current & 31;
-            while (masks[slot] == 0) { current++; slot = current & 31; }
+            if (masks[slot] == 0)
+            {
+                current += BitOperations.TrailingZeroCount(BitOperations.RotateRight(slotMask, slot));
+                slot = current & 31;
+            }
             int word = BitOperations.TrailingZeroCount(masks[slot]), index = slot * 16 + word;
             ulong bits = buckets[index]; int u = word * 64 + BitOperations.TrailingZeroCount(bits);
             buckets[index] = bits & (bits - 1);
-            if (buckets[index] == 0) masks[slot] &= ~(1u << word);
+            if (buckets[index] == 0)
+            {
+                uint wm = masks[slot] & ~(1u << word);
+                masks[slot] = wm;
+                if (wm == 0) slotMask &= ~(1u << slot);
+            }
             pending--;
             int directions = table.LocalDirections[u];
-            if ((directions & 1) != 0) RelaxLocalDistance(table, u + 1, current, distance, buckets, masks, ref pending);
-            if ((directions & 2) != 0) RelaxLocalDistance(table, u - 1, current, distance, buckets, masks, ref pending);
-            if ((directions & 4) != 0) RelaxLocalDistance(table, u + width, current, distance, buckets, masks, ref pending);
-            if ((directions & 8) != 0) RelaxLocalDistance(table, u - width, current, distance, buckets, masks, ref pending);
+            if ((directions & 1) != 0) RelaxLocalDistance(table, u + 1, current, distance, buckets, masks, ref slotMask, ref pending);
+            if ((directions & 2) != 0) RelaxLocalDistance(table, u - 1, current, distance, buckets, masks, ref slotMask, ref pending);
+            if ((directions & 4) != 0) RelaxLocalDistance(table, u + width, current, distance, buckets, masks, ref slotMask, ref pending);
+            if ((directions & 8) != 0) RelaxLocalDistance(table, u - width, current, distance, buckets, masks, ref slotMask, ref pending);
         }
         ExtractEntranceDistances(table, cell, width, distance, result);
     }
@@ -150,7 +160,7 @@ public sealed partial class QueryContext2Level
     }
 
     private static void RelaxLocalDistance(L1ClusterTable table, int cell, int current,
-        Span<ushort> distance, Span<ulong> buckets, Span<uint> masks, ref int pending)
+        Span<ushort> distance, Span<ulong> buckets, Span<uint> masks, ref uint slotMask, ref int pending)
     {
         // All edges entering a cell pay its cell cost, so the first popped
         // predecessor supplies the final distance.
@@ -159,7 +169,7 @@ public sealed partial class QueryContext2Level
         int next = current + table.LocalCosts[cell];
         int word = cell >> 6; ulong bit = 1UL << (cell & 63);
         int newSlot = next & 31;
-        buckets[newSlot * 16 + word] |= bit; masks[newSlot] |= 1u << word;
+        buckets[newSlot * 16 + word] |= bit; masks[newSlot] |= 1u << word; slotMask |= 1u << newSlot;
         old = (ushort)next; pending++;
     }
 }

@@ -9,17 +9,19 @@ public sealed partial class HpaStar2Level
     private void PrepareL2Repair(L2SuperClusterTable sc, L2SuperClusterTable previous,
         L2BuildGraph graph, L1ClusterTable[] oldTables, int x0, int y0, int x1, int y1, bool sameIndices = false)
     {
-        // A complete cluster replacement usually invalidates enough trees that repair
-        // setup loses to a full row. Keep repair for genuinely local graph changes.
-        int changedLocal = -1;
+        // Allow multi-cluster remapped repair up to 5 changed L1 clusters; the per-row
+        // repairLimit (total / 4) automatically falls back to full-row search when heavily disrupted.
+        int changedLocalMask = 0, changedClusters = 0;
+        int width = x1 - x0 + 1, numLocal = width * (y1 - y0 + 1);
         for (int y = y0; y <= y1; y++)
             for (int x = x0; x <= x1; x++)
             {
                 int cid = y * Ncx1 + x;
                 if (ReferenceEquals(L1Tables[cid], oldTables[cid])) continue;
-                if (changedLocal >= 0 || _l1ChangedCellCount[cid] > 8) return;
-                changedLocal = (y - y0) * (x1 - x0 + 1) + x - x0;
+                changedLocalMask |= 1 << ((y - y0) * width + x - x0);
+                if (++changedClusters > 5) return;
             }
+        if (changedClusters == 0) return;
         graph.Previous = previous;
         if (sameIndices)
         {
@@ -70,26 +72,32 @@ public sealed partial class HpaStar2Level
         try
         {
             BuildL2LocalGraph(previous, oldTables, x0, y0, x1, y1, oldGraph);
-            CollectRemappedRepairTargets(sc, previous, graph, oldGraph, changedLocal);
+            CollectRemappedRepairTargets(sc, previous, graph, oldGraph, changedLocalMask, numLocal);
             for (int u = 0; u < sc.TotalL1Nodes; u++)
             {
-                int oldU = graph.NewToOld[u], start = graph.FlatBase[u];
+                int oldU = graph.NewToOld[u];
+                if (oldU < 0) continue;
+                int start = graph.FlatBase[u];
                 var t = graph.Tables[u];
-                if (oldU < 0 || !ReferenceEquals(t, oldGraph.Tables[oldU]))
+                if (!ReferenceEquals(t, oldGraph.Tables[oldU]))
                     for (int j = 0; j < t.K; j++)
                     {
                         int v = start + j;
                         if (v == u) continue;
+                        int oldV = graph.NewToOld[v];
+                        if (oldV < 0) continue;
                         int weight = t.Dist[(u - start) * t.K + j];
-                        if (weight != ushort.MaxValue && weight < RepairEdgeCost(oldGraph, oldU, graph.NewToOld[v]))
+                        if (weight != ushort.MaxValue && weight < RepairEdgeCost(oldGraph, oldU, oldV))
                             graph.Decreased.Add((u, v, weight));
                     }
                 for (int side = 0; side < 4; side++)
                 {
                     int v = graph.Partners[u * 4 + side];
                     if (v < 0) continue;
+                    int oldV = graph.NewToOld[v];
+                    if (oldV < 0) continue;
                     int weight = graph.PartnerCosts[u * 4 + side];
-                    if (weight < RepairEdgeCost(oldGraph, oldU, graph.NewToOld[v]))
+                    if (weight < RepairEdgeCost(oldGraph, oldU, oldV))
                         graph.Decreased.Add((u, v, weight));
                 }
             }
@@ -98,28 +106,32 @@ public sealed partial class HpaStar2Level
     }
 
     private static void CollectRemappedRepairTargets(L2SuperClusterTable sc, L2SuperClusterTable previous,
-        L2BuildGraph graph, L2BuildGraph oldGraph, int changedLocal)
+        L2BuildGraph graph, L2BuildGraph oldGraph, int changedLocalMask, int numLocal)
     {
         var targets = graph.RepairTargets;
         targets.Clear();
-        if (changedLocal < 0) return;
+        if (changedLocalMask == 0) return;
 
-        // An old parent edge can change only inside the replaced L1 table or
+        // An old parent edge can change only inside a replaced L1 table or
         // among its incident boundary edges. Include the old recipients so a
         // removed edge or entrance still causes its surviving target to be checked.
         Span<bool> inspect = stackalloc bool[sc.TotalL1Nodes];
         inspect.Clear();
-        int start = sc.L1Offsets[changedLocal], end = sc.L1Offsets[changedLocal + 1];
-        inspect[start..end].Fill(true);
-        for (int u = previous.L1Offsets[changedLocal]; u < previous.L1Offsets[changedLocal + 1]; u++)
+        for (int loc = 0; loc < numLocal; loc++)
         {
-            int startPartner = u * 4;
-            for (int side = 0; side < 4; side++)
+            if ((changedLocalMask & (1 << loc)) == 0) continue;
+            int start = sc.L1Offsets[loc], end = sc.L1Offsets[loc + 1];
+            inspect[start..end].Fill(true);
+            for (int u = previous.L1Offsets[loc]; u < previous.L1Offsets[loc + 1]; u++)
             {
-                int oldPartner = oldGraph.Partners[startPartner + side];
-                if (oldPartner < 0) continue;
-                int partner = graph.OldToNew[oldPartner];
-                if (partner >= 0) inspect[partner] = true;
+                int startPartner = u * 4;
+                for (int side = 0; side < 4; side++)
+                {
+                    int oldPartner = oldGraph.Partners[startPartner + side];
+                    if (oldPartner < 0) continue;
+                    int partner = graph.OldToNew[oldPartner];
+                    if (partner >= 0) inspect[partner] = true;
+                }
             }
         }
 
@@ -200,13 +212,30 @@ public sealed partial class HpaStar2Level
         else
         {
             int oldParentBase = oldRow * old.TotalL1Nodes;
-            for (int v = 0; v < total; v++)
+            if (inputOffset >= 0)
             {
-                int ov = graph.NewToOld[v];
-                if (ov < 0) { buffer.RepairInvalid[v] = true; buffer.RepairQueue[tail++] = v; }
-                dist[v] = ov < 0 ? int.MaxValue : old.ReadDistance(ov * old.K + oldRow);
-                int op = ov < 0 ? -1 : old.L2ToL1Parent[oldParentBase + ov];
-                parent[v] = (short)(op < 0 ? op : graph.OldToNew[op]);
+                buffer.Input.AsSpan(inputOffset, total).CopyTo(dist);
+                for (int v = 0; v < total; v++)
+                {
+                    int ov = graph.NewToOld[v];
+                    if (ov < 0) { buffer.RepairInvalid[v] = true; buffer.RepairQueue[tail++] = v; parent[v] = -1; }
+                    else
+                    {
+                        int op = old.L2ToL1Parent[oldParentBase + ov];
+                        parent[v] = (short)(op < 0 ? op : graph.OldToNew[op]);
+                    }
+                }
+            }
+            else
+            {
+                for (int v = 0; v < total; v++)
+                {
+                    int ov = graph.NewToOld[v];
+                    if (ov < 0) { buffer.RepairInvalid[v] = true; buffer.RepairQueue[tail++] = v; }
+                    dist[v] = ov < 0 ? int.MaxValue : old.ReadDistance(ov * old.K + oldRow);
+                    int op = ov < 0 ? -1 : old.L2ToL1Parent[oldParentBase + ov];
+                    parent[v] = (short)(op < 0 ? op : graph.OldToNew[op]);
+                }
             }
             added = tail;
             foreach (int v in graph.RepairTargets)
@@ -252,7 +281,7 @@ public sealed partial class HpaStar2Level
             if (dist[edge.u] != int.MaxValue)
                 RelaxL2<InitializedL2Distances>(dist, buffer.DistStamp, parent, ref buffer.Heap, buffer.HeapIdx, buffer.HeapStamp,
                     ref buffer.HCount, gen, edge.v, dist[edge.u] + edge.cost, edge.u);
-        if (inPlace && inputOffset >= 0 && tail == 0 && buffer.HCount == 0)
+        if (inPlace && tail == 0 && buffer.HCount == 0)
         {
             unchanged = true;
             return true;

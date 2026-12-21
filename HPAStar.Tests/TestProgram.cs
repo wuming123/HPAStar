@@ -15,6 +15,9 @@ public static class Program
     {
         if (args.Length > 0) args[0] = args[0].ToLowerInvariant();
         if (args.Length > 0 && args[0] == "asyncpooltest") { AsyncQueryPoolTests.RunAsync().GetAwaiter().GetResult(); return; }
+        if (args.Length > 0 && args[0] == "opt124test") { Opt124Report.RunTests(); return; }
+        if (args.Length > 0 && args[0] == "opt124bench") { Opt124Report.RunBench(); return; }
+        if (args.Length > 0 && args[0] == "shiftbench") { Opt124Report.RunShiftBench(); return; }
         if (args.Length > 0 && args[0] == "openuniformtest") { OpenUniformTests.Run(); return; }
         if (args.Length > 0 && args[0] == "incrementalopttest") { IncrementalOptimizationTests.Run(); return; }
         if (args.Length > 0 && args[0] == "localopttest") { LocalOptimizationTests.Run(); return; }

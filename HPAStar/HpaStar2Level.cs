@@ -483,11 +483,17 @@ public sealed partial class HpaStar2Level
                 var t1 = L1Tables[c1];
                 sc.L1Offsets[locIdx++] = totalL1;
                 totalL1 += t1.K;
+                uint topKeep = 0, rightKeep = 0, bottomKeep = 0, leftKeep = 0;
+                bool thinL2 = CoverOptions.HasL2Thinning;
+                if (thinL2 && t1.K > 0)
+                    ComputeL2KeepMasks(sc.X0, sc.Y0, sc.X1, sc.Y1, t1, out topKeep, out rightKeep, out bottomKeep, out leftKeep);
 
                 for (int e1 = 0; e1 < t1.K; e1++)
                 {
                     int gx = t1.Gx[e1], gy = t1.Gy[e1];
                     int l2Mask = L2BoundaryMask(sc, gx, gy, t1.Sides[e1]);
+                    if (thinL2 && l2Mask != 0)
+                        l2Mask = FilterL2BoundaryMask(l2Mask, t1.Lx[e1], t1.Ly[e1], topKeep, rightKeep, bottomKeep, leftKeep);
                     if (l2Mask == 0) continue;
                     if (sc.K >= L2SuperClusterTable.MaxK) continue;
 
@@ -575,6 +581,7 @@ public sealed partial class HpaStar2Level
         public readonly Dictionary<int, int> StableIds = new();
         public readonly List<(int u, int v, int cost)> Decreased = new();
         public readonly List<int> RepairTargets = new();
+        public readonly bool[] ChangedRows = new bool[L2SuperClusterTable.MaxK];
 
         public void Ensure(int nodeCount)
         {
@@ -815,10 +822,16 @@ public sealed partial class HpaStar2Level
                 if (old.L1Offsets[locIdx] != totalL1) return false;
                 int c1 = c1Y * Ncx1 + c1X;
                 var t1 = L1Tables[c1];
+                uint topKeep = 0, rightKeep = 0, bottomKeep = 0, leftKeep = 0;
+                bool thinL2 = CoverOptions.HasL2Thinning;
+                if (thinL2 && t1.K > 0)
+                    ComputeL2KeepMasks(old.X0, old.Y0, old.X1, old.Y1, t1, out topKeep, out rightKeep, out bottomKeep, out leftKeep);
                 for (int e1 = 0; e1 < t1.K; e1++)
                 {
                     int gx = t1.Gx[e1], gy = t1.Gy[e1];
                     int l2Mask = L2BoundaryMask(old, gx, gy, t1.Sides[e1]);
+                    if (thinL2 && l2Mask != 0)
+                        l2Mask = FilterL2BoundaryMask(l2Mask, t1.Lx[e1], t1.Ly[e1], topKeep, rightKeep, bottomKeep, leftKeep);
                     if (l2Mask == 0) continue;
                     if (k >= L2SuperClusterTable.MaxK) continue;
                     if (k >= old.K || old.Gx[k] != gx || old.Gy[k] != gy || old.Sides[k] != (byte)l2Mask
@@ -899,11 +912,18 @@ public sealed partial class HpaStar2Level
 
                 PrepareL2Repair(sc, sc, graph, _oldL1Scratch, startC1X, startC1Y, endC1X, endC1Y, sameIndices: true);
                 bool useBuckets = dirtyRows >= 64 && totalL1 >= 512 && L2EdgesFitBuckets(graph, totalL1);
-                RunL2Rows(sc, graph, parallelInner, null, dirtyList, dirtyRows, useBuckets);
+                Array.Clear(graph.ChangedRows, 0, kSc);
+                RunL2Rows(sc, graph, parallelInner, null, dirtyList, dirtyRows, useBuckets, graph.ChangedRows);
                 if (timing) Interlocked.Add(ref UpdatePhaseStats.L2RowTicks, Stopwatch.GetTimestamp() - t2);
 
+                int changedCount = 0;
+                for (int idx = 0; idx < dirtyRows; idx++)
+                {
+                    int row = dirtyList[idx];
+                    if (graph.ChangedRows[row]) dirtyList[changedCount++] = row;
+                }
                 long t3 = timing ? Stopwatch.GetTimestamp() : 0;
-                if (!TryPatchL2CsrInPlace(sc, dirtyList, dirtyRows, out graphChanged))
+                if (changedCount > 0 && !TryPatchL2CsrInPlace(sc, dirtyList, changedCount, out graphChanged))
                     topoChanged = RebuildL2CsrInPlace(sc, out compDirty);
                 if (timing) Interlocked.Add(ref UpdatePhaseStats.L2CsrTicks, Stopwatch.GetTimestamp() - t3);
             }
@@ -922,49 +942,126 @@ public sealed partial class HpaStar2Level
     /// </summary>
     private static bool TryPatchL2CsrInPlace(L2SuperClusterTable sc, int[] dirtyList, int nDirty, out bool graphChanged)
     {
+        if (nDirty == 0)
+        {
+            graphChanged = false;
+            return true;
+        }
+        // Keep graphChanged = true on early return false so Publish invalidates _lowerBoundGraph
+        // after UpdateL2InPlace falls back to RebuildL2CsrInPlace.
         graphChanged = true;
         int k = sc.K;
-        int combinedWeights = 0;
         var entToFlat = sc.L2EntToFlatL1;
-        for (int di = 0; di < nDirty; di++)
+        var adjOffset = sc.AdjOffset;
+        var compact = sc.CompactDistances;
+        var wide = sc.L2ToL1DistT;
+        var packed = sc.PackedAdjacency;
+        var adjTarget = sc.AdjTarget;
+        var adjWeight = sc.AdjWeight;
+        bool useCompact = compact.Length != 0;
+        bool changed = false;
+
+        const int RowBlock = 16;
+        Span<int> cursors = stackalloc int[RowBlock];
+        Span<int> ends = stackalloc int[RowBlock];
+
+        for (int first = 0; first < nDirty; first += RowBlock)
         {
-            int i = dirtyList[di];
-            int start = sc.AdjOffset[i], end = sc.AdjOffset[i + 1];
-            int cursor = start;
-            for (int j = 0; j < k; j++)
+            int tileLen = Math.Min(RowBlock, nDirty - first);
+            for (int r = 0; r < tileLen; r++)
             {
-                if (j == i) continue;
-                int d = sc.ReadDistance(entToFlat[j] * k + i);
-                if (d == L2SuperClusterTable.Unreachable) continue;
-                if (cursor >= end || sc.ReadAdjacencyTarget(cursor) != j) return false;
-                combinedWeights |= d;
-                cursor++;
+                int row = dirtyList[first + r];
+                cursors[r] = adjOffset[row];
+                ends[r] = adjOffset[row + 1];
             }
-            if (cursor != end) return false;
-        }
 
-        if (combinedWeights > L2SuperClusterTable.MaxPackedAdjWeight)
-            sc.PromoteAdjacency();
-
-        graphChanged = false;
-        for (int di = 0; di < nDirty; di++)
-        {
-            int i = dirtyList[di];
-            int cursor = sc.AdjOffset[i];
-            for (int j = 0; j < k; j++)
+            if (useCompact)
             {
-                if (j == i) continue;
-                int d = sc.ReadDistance(entToFlat[j] * k + i);
-                if (d == L2SuperClusterTable.Unreachable) continue;
-                sc.ReadAdjacencyEdge(cursor, out _, out int before);
-                if (before != d)
+                for (int j = 0; j < k; j++)
                 {
-                    graphChanged = true;
-                    sc.WriteAdjacencyEdge(cursor, j, d);
+                    int rowBase = entToFlat[j] * k;
+                    for (int r = 0; r < tileLen; r++)
+                    {
+                        int i = dirtyList[first + r];
+                        if (j == i) continue;
+                        ushort d = compact[rowBase + i];
+                        if (d == ushort.MaxValue) continue;
+                        int cursor = cursors[r];
+                        if (cursor >= ends[r]) return false;
+                        if (packed.Length != 0)
+                        {
+                            uint edge = packed[cursor];
+                            if ((int)(edge & L2SuperClusterTable.AdjTargetMask) != j) return false;
+                            if ((int)(edge >> L2SuperClusterTable.AdjTargetBits) != d)
+                            {
+                                packed[cursor] = ((uint)d << L2SuperClusterTable.AdjTargetBits) | (uint)j;
+                                changed = true;
+                            }
+                        }
+                        else
+                        {
+                            if (adjTarget[cursor] != j) return false;
+                            if (adjWeight[cursor] != d)
+                            {
+                                adjWeight[cursor] = d;
+                                changed = true;
+                            }
+                        }
+                        cursors[r] = cursor + 1;
+                    }
                 }
-                cursor++;
             }
+            else
+            {
+                for (int j = 0; j < k; j++)
+                {
+                    int rowBase = entToFlat[j] * k;
+                    for (int r = 0; r < tileLen; r++)
+                    {
+                        int i = dirtyList[first + r];
+                        if (j == i) continue;
+                        int d = wide[rowBase + i];
+                        if (d == L2SuperClusterTable.Unreachable) continue;
+                        int cursor = cursors[r];
+                        if (cursor >= ends[r]) return false;
+                        if (packed.Length != 0)
+                        {
+                            uint edge = packed[cursor];
+                            if ((int)(edge & L2SuperClusterTable.AdjTargetMask) != j) return false;
+                            if (d > L2SuperClusterTable.MaxPackedAdjWeight)
+                            {
+                                sc.PromoteAdjacency();
+                                packed = sc.PackedAdjacency;
+                                adjTarget = sc.AdjTarget;
+                                adjWeight = sc.AdjWeight;
+                                adjWeight[cursor] = d;
+                                changed = true;
+                            }
+                            else if ((int)(edge >> L2SuperClusterTable.AdjTargetBits) != d)
+                            {
+                                packed[cursor] = ((uint)d << L2SuperClusterTable.AdjTargetBits) | (uint)j;
+                                changed = true;
+                            }
+                        }
+                        else
+                        {
+                            if (adjTarget[cursor] != j) return false;
+                            if (adjWeight[cursor] != d)
+                            {
+                                adjWeight[cursor] = d;
+                                changed = true;
+                            }
+                        }
+                        cursors[r] = cursor + 1;
+                    }
+                }
+            }
+
+            for (int r = 0; r < tileLen; r++)
+                if (cursors[r] != ends[r]) return false;
         }
+
+        graphChanged = changed;
         return true;
     }
 
@@ -1693,8 +1790,9 @@ public sealed partial class HpaStar2Level
 
                 if (inPlace[i])
                 {
-                    if (inPlaceGraphChanged[i] || !L2BoundaryCostsUnchanged(L2Tables[c2]))
-                        _lowerBoundGraph?.Invalidate(c2);
+                    bool boundaryChanged = !L2BoundaryCostsUnchanged(L2Tables[c2]);
+                    if (inPlaceGraphChanged[i] || boundaryChanged)
+                        _lowerBoundGraph?.Invalidate(c2, internalChanged: inPlaceGraphChanged[i], boundaryChanged: boundaryChanged, entrancesChanged: false);
                     if (inPlaceTopo[i])
                     {
                         if (inPlaceCompDirty[i]) compDirtyL2 = true;
@@ -1707,10 +1805,11 @@ public sealed partial class HpaStar2Level
                 var nsc = newScs[i]!;
                 newScs[i] = null;
                 var oldSc = L2Tables[c2];
-                if (!L2TopoEqual(nsc, oldSc) ||
-                    !nsc.AdjacencyEqual(oldSc) ||
-                    !L2BoundaryCostsUnchanged(oldSc))
-                    _lowerBoundGraph?.Invalidate(c2);
+                bool entrancesChanged = !L2EntranceSetEqual(nsc, oldSc);
+                bool internalChanged = entrancesChanged || !L2TopoEqual(nsc, oldSc) || !nsc.AdjacencyEqual(oldSc);
+                bool boundaryChanged2 = !L2BoundaryCostsUnchanged(oldSc);
+                if (internalChanged || boundaryChanged2)
+                    _lowerBoundGraph?.Invalidate(c2, internalChanged, boundaryChanged2, entrancesChanged);
                 long tc0 = timing ? Stopwatch.GetTimestamp() : 0;
                 bool fullyEqual = L2FullyEqual(nsc, oldSc);
                 if (timing) UpdatePhaseStats.L2CmpTicks += Stopwatch.GetTimestamp() - tc0;

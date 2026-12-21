@@ -48,42 +48,73 @@ public sealed partial class HpaStar2Level
     }
 
     private void RunL2Rows(L2SuperClusterTable sc, L2BuildGraph graph, bool parallel,
-        bool[]? needs, int[]? rows, int count, bool useBuckets = false)
+        bool[]? needs, int[]? rows, int count, bool useBuckets = false, bool[]? changedRows = null)
     {
         // Fast path for in-place repair batches on large supercluster matrices (>~192 KiB):
         // preload old distances via blocked-transpose scan and skip writeback on unchanged rows.
         if (ReferenceEquals(sc, graph.Previous) && count >= 4 &&
             sc.K * sc.TotalL1Nodes >= 96 * 1024 && graph.Decreased.Count <= 2 * sc.TotalL1Nodes)
         {
-            RunL2RowsInPlaceRepair(sc, graph, parallel, needs, rows, count, useBuckets);
+            RunL2RowsInPlaceRepair(sc, graph, parallel, needs, rows, count, useBuckets, changedRows);
             return;
         }
 
         // Wide matrices only need staging for large writes. Compact matrices stage
         // anyway to check for overflow, so batch columns when enough rows are available.
         bool compact = sc.CompactDistances.Length != 0;
+        bool preloadRemapped = graph.Previous != null && !ReferenceEquals(sc, graph.Previous) &&
+            count >= 4 && sc.K * sc.TotalL1Nodes >= 48 * 1024 && graph.Decreased.Count <= 2 * sc.TotalL1Nodes;
         bool blocked = sc.K * sc.TotalL1Nodes >= 256 * 1024 && (rows == null || count >= 8);
-        int block = blocked ? 16 : 1;
-        if (!blocked && compact && count >= 16)
+        int block = blocked || preloadRemapped ? 16 : 1;
+        if (!blocked && !preloadRemapped && compact && count >= 16)
             block = 16;
         if (parallel && count >= 16 && block > 1)
         {
             int targetBlocks = Math.Min(count, Math.Max(2, Environment.ProcessorCount * 2));
-            block = Math.Min(block, (count + targetBlocks - 1) / targetBlocks);
+            block = Math.Min(block, Math.Max(preloadRemapped ? 2 : 1, (count + targetBlocks - 1) / targetBlocks));
         }
         bool staged = compact || blocked;
+        bool useParallel = parallel && count >= 16 && _parallelExecutor.ConcurrencyLevel > 1;
+        int total = sc.TotalL1Nodes;
+        int inputStride = (total & 31) == 0 ? total + 16 : total;
         int blocks = (count + block - 1) / block;
+        List<int>? deferredWideRows = null;
         void Run(int b, L2RowBuffers buffer)
         {
-            int end = Math.Min(count, (b + 1) * block), written = 0;
-            if (staged && buffer.Output.Length < block * sc.TotalL1Nodes)
+            int startIdx = b * block;
+            int end = Math.Min(count, startIdx + block), written = 0;
+            if (staged && buffer.Output.Length < block * total)
                 buffer.Output = new int[block * buffer.Dist.Length];
-            for (int index = b * block; index < end; index++)
+            int preloadCount = 0;
+            if (preloadRemapped)
+            {
+                for (int index = startIdx; index < end; index++)
+                {
+                    int row = rows == null ? index : rows[index];
+                    if (needs != null && !needs[row]) { buffer.InputOffsets[index - startIdx] = -1; continue; }
+                    int oldRow = graph.PreviousRows[sc.L2EntToFlatL1[row]];
+                    if (oldRow < 0) { buffer.InputOffsets[index - startIdx] = -1; continue; }
+                    buffer.InputRows[preloadCount] = oldRow;
+                    buffer.InputOffsets[index - startIdx] = preloadCount * inputStride;
+                    preloadCount++;
+                }
+                if (preloadCount >= 2)
+                {
+                    int neededInput = preloadCount * inputStride;
+                    if (buffer.Input.Length < neededInput)
+                        buffer.Input = new int[block * (buffer.Dist.Length + 16)];
+                    PreloadRemappedRepairBlock(graph.Previous!, graph.OldToNew, total, inputStride, preloadCount, buffer);
+                }
+                else
+                    preloadCount = 0;
+            }
+            for (int index = startIdx; index < end; index++)
             {
                 int row = rows == null ? index : rows[index];
                 if (needs != null && !needs[row]) continue;
-                int outputOffset = staged ? written * sc.TotalL1Nodes : -1;
-                if (!TryRepairL2Row(sc, graph, row, buffer, outputOffset))
+                int outputOffset = staged ? written * total : -1;
+                int inputOffset = preloadCount > 0 ? buffer.InputOffsets[index - startIdx] : -1;
+                if (!TryRepairL2RowCore(sc, graph, row, buffer, outputOffset, inputOffset, out bool unchanged))
                 {
                     if (graph.Previous != null && UpdatePhaseStats.Enabled)
                         Interlocked.Increment(ref UpdatePhaseStats.L2RepairFallback);
@@ -91,28 +122,63 @@ public sealed partial class HpaStar2Level
                         ComputeL2RowCore<BucketL2Distances>(sc, graph, row, buffer, outputOffset);
                     else
                         ComputeL2Row(sc, graph, row, buffer, outputOffset);
+                    if (changedRows != null) changedRows[row] = true;
+                    buffer.OutputRows[written++] = row;
                 }
-                else if (UpdatePhaseStats.Enabled) Interlocked.Increment(ref UpdatePhaseStats.L2RowsRepaired);
-                buffer.OutputRows[written++] = row;
+                else
+                {
+                    if (UpdatePhaseStats.Enabled) Interlocked.Increment(ref UpdatePhaseStats.L2RowsRepaired);
+                    if (!unchanged)
+                    {
+                        if (changedRows != null) changedRows[row] = true;
+                        buffer.OutputRows[written++] = row;
+                    }
+                }
             }
             if (!staged || written == 0) return;
             if (compact)
             {
-                bool requiresWide = buffer.Output.AsSpan(0, written * sc.TotalL1Nodes)
+                bool requiresWide = buffer.Output.AsSpan(0, written * total)
                     .IndexOfAnyInRange((int)ushort.MaxValue, int.MaxValue - 1) >= 0;
-                // A promotion copies completed columns. Serialize publication while repair
-                // workers keep reading their own untouched column.
-                if (parallel && count >= 16 && _parallelExecutor.ConcurrencyLevel > 1)
-                    lock (sc) StoreL2DistanceBlock(sc, buffer, written, requiresWide);
+                if (useParallel)
+                {
+                    if (!requiresWide)
+                    {
+                        // Each parallel block owns strictly disjoint columns and promotion is deferred
+                        // until after ParallelFor completes, so no lock is needed on the compact hot path.
+                        StoreL2DistanceBlockCompact(sc.CompactDistances, total, sc.K, buffer, written);
+                    }
+                    else
+                    {
+                        lock (sc)
+                        {
+                            deferredWideRows ??= new List<int>();
+                            for (int r = 0; r < written; r++) deferredWideRows.Add(buffer.OutputRows[r]);
+                        }
+                    }
+                }
                 else
                     StoreL2DistanceBlock(sc, buffer, written, requiresWide);
             }
             else
                 StoreL2DistanceBlock(sc, buffer, written, false);
         }
-        if (parallel && count >= 16 && _parallelExecutor.ConcurrencyLevel > 1)
+        if (useParallel)
+        {
             _parallelExecutor.ParallelFor(0, blocks, () => RentL2RowBuffers(sc.TotalL1Nodes),
                 (b, buffer) => { Run(b, buffer); return buffer; }, ReturnL2RowBuffers);
+            if (deferredWideRows != null)
+            {
+                sc.PromoteDistances();
+                var buffer = RentL2RowBuffers(total);
+                try
+                {
+                    foreach (int row in deferredWideRows)
+                        ComputeL2Row(sc, graph, row, buffer, -1);
+                }
+                finally { ReturnL2RowBuffers(buffer); }
+            }
+        }
         else
         {
             var buffer = RentL2RowBuffers(sc.TotalL1Nodes);
@@ -122,7 +188,7 @@ public sealed partial class HpaStar2Level
     }
 
     private void RunL2RowsInPlaceRepair(L2SuperClusterTable sc, L2BuildGraph graph, bool parallel,
-        bool[]? needs, int[]? rows, int count, bool useBuckets)
+        bool[]? needs, int[]? rows, int count, bool useBuckets, bool[]? changedRows = null)
     {
         bool compact = sc.CompactDistances.Length != 0;
         int block = 16;
@@ -136,6 +202,7 @@ public sealed partial class HpaStar2Level
         // Pad power-of-2 row strides to prevent 2K/4K L1d cache-set aliasing during transposed preload.
         int inputStride = (total & 31) == 0 ? total + 16 : total;
         int blocks = (count + block - 1) / block;
+        List<int>? deferredWideRows = null;
         void Run(int b, L2RowBuffers buffer)
         {
             int startIdx = b * block;
@@ -179,12 +246,17 @@ public sealed partial class HpaStar2Level
                         ComputeL2RowCore<BucketL2Distances>(sc, graph, row, buffer, outputOffset);
                     else
                         ComputeL2Row(sc, graph, row, buffer, outputOffset);
+                    if (changedRows != null) changedRows[row] = true;
                     buffer.OutputRows[written++] = row;
                 }
                 else
                 {
                     if (UpdatePhaseStats.Enabled) Interlocked.Increment(ref UpdatePhaseStats.L2RowsRepaired);
-                    if (!unchanged) buffer.OutputRows[written++] = row;
+                    if (!unchanged)
+                    {
+                        if (changedRows != null) changedRows[row] = true;
+                        buffer.OutputRows[written++] = row;
+                    }
                 }
             }
             if (written == 0) return;
@@ -193,7 +265,20 @@ public sealed partial class HpaStar2Level
                 bool requiresWide = buffer.Output.AsSpan(0, written * total)
                     .IndexOfAnyInRange((int)ushort.MaxValue, int.MaxValue - 1) >= 0;
                 if (useParallel)
-                    lock (sc) StoreL2DistanceBlock(sc, buffer, written, requiresWide);
+                {
+                    if (!requiresWide)
+                    {
+                        StoreL2DistanceBlockCompact(sc.CompactDistances, total, sc.K, buffer, written);
+                    }
+                    else
+                    {
+                        lock (sc)
+                        {
+                            deferredWideRows ??= new List<int>();
+                            for (int r = 0; r < written; r++) deferredWideRows.Add(buffer.OutputRows[r]);
+                        }
+                    }
+                }
                 else
                     StoreL2DistanceBlock(sc, buffer, written, requiresWide);
             }
@@ -201,13 +286,60 @@ public sealed partial class HpaStar2Level
                 StoreL2DistanceBlock(sc, buffer, written, false);
         }
         if (useParallel)
+        {
             _parallelExecutor.ParallelFor(0, blocks, () => RentL2RowBuffers(total),
                 (b, buffer) => { Run(b, buffer); return buffer; }, ReturnL2RowBuffers);
+            if (deferredWideRows != null)
+            {
+                sc.PromoteDistances();
+                var buffer = RentL2RowBuffers(total);
+                try
+                {
+                    foreach (int row in deferredWideRows)
+                        ComputeL2Row(sc, graph, row, buffer, -1);
+                }
+                finally { ReturnL2RowBuffers(buffer); }
+            }
+        }
         else
         {
             var buffer = RentL2RowBuffers(total);
             try { for (int b = 0; b < blocks; b++) Run(b, buffer); }
             finally { ReturnL2RowBuffers(buffer); }
+        }
+    }
+
+    private static void PreloadRemappedRepairBlock(
+        L2SuperClusterTable old, int[] oldToNew, int newTotal, int inputStride, int count, L2RowBuffers buffer)
+    {
+        int oldK = old.K, oldTotal = old.TotalL1Nodes;
+        var input = buffer.Input;
+        var oldRows = buffer.InputRows;
+        input.AsSpan(0, count * inputStride).Fill(int.MaxValue);
+        var oldCompact = Volatile.Read(ref old.CompactDistances);
+        if (oldCompact.Length != 0)
+        {
+            for (int ov = 0, rowBase = 0; ov < oldTotal; ov++, rowBase += oldK)
+            {
+                int nv = oldToNew[ov];
+                if (nv < 0) continue;
+                for (int r = 0; r < count; r++)
+                {
+                    ushort val = oldCompact[rowBase + oldRows[r]];
+                    input[r * inputStride + nv] = val == ushort.MaxValue ? int.MaxValue : val;
+                }
+            }
+        }
+        else
+        {
+            var oldWide = old.L2ToL1DistT;
+            for (int ov = 0, rowBase = 0; ov < oldTotal; ov++, rowBase += oldK)
+            {
+                int nv = oldToNew[ov];
+                if (nv < 0) continue;
+                for (int r = 0; r < count; r++)
+                    input[r * inputStride + nv] = oldWide[rowBase + oldRows[r]];
+            }
         }
     }
 
@@ -260,6 +392,35 @@ public sealed partial class HpaStar2Level
         }
     }
 
+    private static void StoreL2DistanceBlockCompact(ushort[] compact, int total, int k, L2RowBuffers buffer, int count)
+    {
+        var output = buffer.Output;
+        var outputRows = buffer.OutputRows;
+        bool contiguous = true;
+        for (int r = 1; r < count; r++)
+        {
+            if (outputRows[r] != outputRows[r - 1] + 1)
+            {
+                contiguous = false;
+                break;
+            }
+        }
+        if (contiguous)
+        {
+            int firstRow = outputRows[0];
+            for (int flat = 0, rowBase = firstRow; flat < total; flat++, rowBase += k)
+                for (int r = 0; r < count; r++)
+                    // Both the compact infinity sentinel and the low bits of int.MaxValue are 0xffff.
+                    compact[rowBase + r] = unchecked((ushort)output[r * total + flat]);
+        }
+        else
+        {
+            for (int flat = 0, rowBase = 0; flat < total; flat++, rowBase += k)
+                for (int r = 0; r < count; r++)
+                    compact[rowBase + outputRows[r]] = unchecked((ushort)output[r * total + flat]);
+        }
+    }
+
     private static void StoreL2DistanceBlock(L2SuperClusterTable sc, L2RowBuffers buffer, int count, bool requiresWide)
     {
         if (requiresWide) sc.PromoteDistances();
@@ -267,17 +428,16 @@ public sealed partial class HpaStar2Level
         var compact = sc.CompactDistances;
         if (compact.Length != 0)
         {
-            for (int flat = 0; flat < total; flat++)
-                for (int r = 0; r < count; r++)
-                    // Both the compact infinity sentinel and the low bits of int.MaxValue are 0xffff.
-                    compact[flat * k + buffer.OutputRows[r]] = unchecked((ushort)buffer.Output[r * total + flat]);
+            StoreL2DistanceBlockCompact(compact, total, k, buffer, count);
         }
         else
         {
+            var output = buffer.Output;
+            var outputRows = buffer.OutputRows;
             var wide = sc.L2ToL1DistT;
-            for (int flat = 0; flat < total; flat++)
+            for (int flat = 0, rowBase = 0; flat < total; flat++, rowBase += k)
                 for (int r = 0; r < count; r++)
-                    wide[flat * k + buffer.OutputRows[r]] = buffer.Output[r * total + flat];
+                    wide[rowBase + outputRows[r]] = output[r * total + flat];
         }
     }
 
