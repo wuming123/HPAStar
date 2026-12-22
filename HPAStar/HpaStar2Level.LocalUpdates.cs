@@ -25,7 +25,7 @@ public sealed partial class HpaStar2Level
         table.EnsureEntranceCapacity();
         int k = old.K;
         old.Lx.AsSpan(0, k).CopyTo(table.Lx); old.Ly.AsSpan(0, k).CopyTo(table.Ly);
-        old.Sides.AsSpan(0, k).CopyTo(table.Sides); old.Offs.AsSpan(0, k).CopyTo(table.Offs);
+        old.Sides.AsSpan(0, k).CopyTo(table.Sides);
         old.Gx.AsSpan(0, k).CopyTo(table.Gx); old.Gy.AsSpan(0, k).CopyTo(table.Gy);
         old.Slot.CopyTo(table.Slot, 0);
         table.EnsureLargeCapacity();
@@ -111,13 +111,111 @@ public sealed partial class HpaStar2Level
         }
 
         int reused = 0;
+        if (hasDecrease && n == 1)
+        {
+            int c = changed[0];
+            byte before = old.LocalCosts[c], after = ctx.LocalWalk[c];
+            int cx = c % ctxBw, cy = c / ctxBw;
+            bool isWallOpen = before == 0;
+            int delta = before - after;
+            byte cEnt = touchesBorder ? isEntrance[c] : (byte)0;
+            int nbCount = 0;
+            Span<int> nbs = stackalloc int[4];
+            Span<byte> nbNibs = stackalloc byte[4];
+            Span<int> nbDists = stackalloc int[4];
+            // Ascending cell id order matches RunFlowDial tie-breaking: Up (c-bw), Left (c-1), Right (c+1), Down (c+bw).
+            if (cy > 0 && ctx.LocalWalk[c - ctxBw] != 0) { nbs[nbCount] = c - ctxBw; nbNibs[nbCount++] = (byte)((int)Dir.Up + 1); }
+            if (cx > 0 && ctx.LocalWalk[c - 1] != 0) { nbs[nbCount] = c - 1; nbNibs[nbCount++] = (byte)((int)Dir.Left + 1); }
+            if (cx + 1 < ctxBw && ctx.LocalWalk[c + 1] != 0) { nbs[nbCount] = c + 1; nbNibs[nbCount++] = (byte)((int)Dir.Right + 1); }
+            if (cy + 1 < ctxBh && ctx.LocalWalk[c + ctxBw] != 0) { nbs[nbCount] = c + ctxBw; nbNibs[nbCount++] = (byte)((int)Dir.Down + 1); }
+            bool uniformCluster = ctx.T.UniformCost != 0;
+
+            for (int e = 0; e < ctx.K; e++)
+            {
+                int row = e * area;
+                int root = ctx.T.Ly[e] * ctxBw + ctx.T.Lx[e];
+                if (!isWallOpen && c == root)
+                {
+                    ctx.ReuseRows[e] = true;
+                    reused++;
+                    old.NibbleFlowField.AsSpan(row >> 1, area >> 1).CopyTo(ctx.T.NibbleFlowField.AsSpan(row >> 1));
+                    old.Dist.AsSpan(e * old.K, old.K).CopyTo(ctx.T.Dist.AsSpan(e * ctx.K));
+                    ctx.T.Dist[e * ctx.K + e] = after;
+                    continue;
+                }
+
+                if (!isWallOpen)
+                {
+                    int cNib = ReadFlowNibble(old.NibbleFlowField, row + c);
+                    if (cNib == 0)
+                    {
+                        ctx.ReuseRows[e] = true;
+                        reused++;
+                        old.NibbleFlowField.AsSpan(row >> 1, area >> 1).CopyTo(ctx.T.NibbleFlowField.AsSpan(row >> 1));
+                        old.Dist.AsSpan(e * old.K, old.K).CopyTo(ctx.T.Dist.AsSpan(e * ctx.K));
+                        continue;
+                    }
+                    int oldDc = TraceOldFlowDist(old.NibbleFlowField, old.LocalCosts, row, c, ctxBw);
+                    int newDc = oldDc - delta;
+                    bool affected = false;
+                    for (int ni = 0; ni < nbCount; ni++)
+                    {
+                        int v = nbs[ni];
+                        int dv = TraceOldFlowDist(old.NibbleFlowField, old.LocalCosts, row, v, ctxBw);
+                        if (newDc + ctx.LocalWalk[v] <= dv) { affected = true; break; }
+                    }
+                    if (affected) continue;
+                    ctx.ReuseRows[e] = true;
+                    reused++;
+                    old.NibbleFlowField.AsSpan(row >> 1, area >> 1).CopyTo(ctx.T.NibbleFlowField.AsSpan(row >> 1));
+                    old.Dist.AsSpan(e * old.K, old.K).CopyTo(ctx.T.Dist.AsSpan(e * ctx.K));
+                    if (cEnt != 0) ctx.T.Dist[e * ctx.K + (cEnt - 1)] = (ushort)newDc;
+                }
+                else
+                {
+                    int bestDu = int.MaxValue;
+                    byte bestNib = 0;
+                    bool tie = false;
+                    for (int ni = 0; ni < nbCount; ni++)
+                    {
+                        int du = TraceOldFlowDist(old.NibbleFlowField, old.LocalCosts, row, nbs[ni], ctxBw);
+                        nbDists[ni] = du;
+                        if (du < bestDu) { bestDu = du; bestNib = nbNibs[ni]; tie = false; }
+                        else if (du == bestDu && du != int.MaxValue) tie = true;
+                    }
+                    if (bestDu == int.MaxValue)
+                    {
+                        ctx.ReuseRows[e] = true;
+                        reused++;
+                        old.NibbleFlowField.AsSpan(row >> 1, area >> 1).CopyTo(ctx.T.NibbleFlowField.AsSpan(row >> 1));
+                        old.Dist.AsSpan(e * old.K, old.K).CopyTo(ctx.T.Dist.AsSpan(e * ctx.K));
+                        continue;
+                    }
+                    // Uniform clusters use FIFO BFS rather than cell-id Dial tie-breaking; skip ties there.
+                    if (uniformCluster && tie) continue;
+                    int newDc = bestDu + after;
+                    bool affected = false;
+                    for (int ni = 0; ni < nbCount; ni++)
+                        if (newDc + ctx.LocalWalk[nbs[ni]] <= nbDists[ni]) { affected = true; break; }
+                    if (affected) continue;
+                    ctx.ReuseRows[e] = true;
+                    reused++;
+                    old.NibbleFlowField.AsSpan(row >> 1, area >> 1).CopyTo(ctx.T.NibbleFlowField.AsSpan(row >> 1));
+                    WriteNibble(ctx.T.NibbleFlowField, row + c, bestNib);
+                    old.Dist.AsSpan(e * old.K, old.K).CopyTo(ctx.T.Dist.AsSpan(e * ctx.K));
+                }
+            }
+            if (UpdatePhaseStats.Enabled) Interlocked.Add(ref UpdatePhaseStats.L1RowsReused, reused);
+            return;
+        }
+
         for (int e = 0; e < ctx.K; e++)
         {
             int row = e * area;
             bool affected = false;
             if (hasDecrease)
             {
-                // When any cell decreased in cost or opened from a wall, a flow row is unchanged
+                // When multiple cells decreased or opened, a flow row is unchanged
                 // if every changed cell and its in-bounds 4 neighbors were unreachable from this entrance.
                 for (int i = 0; i < n; i++)
                 {
@@ -167,6 +265,19 @@ public sealed partial class HpaStar2Level
             ctx.T.Dist[e * ctx.K + e] = ctx.LocalWalk[ctx.T.Ly[e] * ctxBw + ctx.T.Lx[e]];
         }
         if (UpdatePhaseStats.Enabled) Interlocked.Add(ref UpdatePhaseStats.L1RowsReused, reused);
+    }
+
+    private static int TraceOldFlowDist(byte[] field, byte[] oldCosts, int rowBase, int cell, int bw)
+    {
+        int d = 0, cur = cell;
+        while (true)
+        {
+            int nib = ReadFlowNibble(field, rowBase + cur);
+            if (nib == 5) return d;
+            if (nib == 0) return int.MaxValue;
+            d += oldCosts[cur];
+            cur += nib switch { 1 => -bw, 2 => 1, 3 => bw, _ => -1 };
+        }
     }
 
     private static int ReadFlowNibble(byte[] field, int index) =>

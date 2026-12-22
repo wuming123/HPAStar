@@ -26,7 +26,6 @@ internal sealed class L2LowerBoundGraph
     {
         internal readonly int[] Matrix;
         internal readonly ushort[] NarrowMatrix;
-        internal ushort[] WitnessScratch = [], WitnessTranspose = [];
         internal readonly EdgeBlock BoundaryScratch;
 
         internal BuildScratch(L2LowerBoundGraph graph)
@@ -35,61 +34,40 @@ internal sealed class L2LowerBoundGraph
             NarrowMatrix = new ushort[graph._groups * graph._groups];
             BoundaryScratch = new EdgeBlock(graph._groups);
         }
-
-        internal void EnsureWitnessCapacity(int words)
-        {
-            if (WitnessScratch.Length >= words) return;
-            WitnessScratch = new ushort[words];
-            WitnessTranspose = new ushort[words];
-        }
     }
 
-    internal sealed class EdgeBlock
+    internal sealed class InternalBlock
     {
-        internal const int InternalTargetBits = 7;
-        internal const uint InternalTargetMask = (1u << InternalTargetBits) - 1;
-        internal const int MaxPackedWeight = (int)(uint.MaxValue >> InternalTargetBits);
-
-        internal readonly int[] Offset;
-        // At most 32768 groups on the supported 2048x2048 maps. Costs stay int.
-        internal ushort[] Target = Array.Empty<ushort>();
-        internal int[] Weight = Array.Empty<int>();
-        internal uint[] PackedInternal = Array.Empty<uint>();
         // Metric-closed dense internal matrix (groups x groups) enabling same-supercluster
         // pruning and contiguous AVX2 relaxation without gather instructions.
         internal ushort[] DenseInternal = Array.Empty<ushort>();
         internal int[] DenseInternalWide = Array.Empty<int>();
         internal ulong NonEmptyRowsLow, NonEmptyRowsHigh;
-        internal EdgeBlock(int groups) => Offset = new int[groups + 1];
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal bool HasDenseRow(int local) =>
             local < 64 ? (NonEmptyRowsLow & (1UL << local)) != 0 : (NonEmptyRowsHigh & (1UL << (local - 64))) != 0;
-
-        internal void ReadEdge(int index, int groupBase, out int target, out int weight)
-        {
-            if (PackedInternal.Length != 0)
-            {
-                uint edge = PackedInternal[index];
-                target = groupBase | (int)(edge & InternalTargetMask);
-                weight = (int)(edge >> InternalTargetBits);
-            }
-            else
-            {
-                target = Target[index];
-                weight = Weight[index];
-            }
-        }
     }
+
+    internal sealed class EdgeBlock
+    {
+        internal readonly int[] Offset;
+        // At most 32768 groups on the supported 2048x2048 maps. Costs stay int.
+        internal ushort[] Target = Array.Empty<ushort>();
+        internal int[] Weight = Array.Empty<int>();
+        internal EdgeBlock(int groups) => Offset = new int[groups + 1];
+    }
+
     internal sealed class ClusterBlock
     {
-        internal readonly EdgeBlock Internal, Boundary;
+        internal readonly InternalBlock Internal;
+        internal readonly EdgeBlock Boundary;
         // Fast path for non-corner groups with 0 or 1 boundary edge:
         // 0 = no edge, uint.MaxValue = multiple edges (use Boundary CSR), else ((uint)weight << 16) | target.
         internal readonly uint[] SingleBoundary;
         internal ClusterBlock(int groups)
         {
-            Internal = new EdgeBlock(groups);
+            Internal = new InternalBlock();
             Boundary = new EdgeBlock(groups);
             SingleBoundary = new uint[groups];
         }
@@ -120,9 +98,6 @@ internal sealed class L2LowerBoundGraph
     }
 
     internal bool IsDirty => Volatile.Read(ref _reverseDirty);
-
-    internal void Invalidate(int cid) =>
-        Invalidate(cid, internalChanged: true, boundaryChanged: true, entrancesChanged: true);
 
     internal void Invalidate(int cid, bool internalChanged, bool boundaryChanged, bool entrancesChanged)
     {
@@ -167,17 +142,20 @@ internal sealed class L2LowerBoundGraph
             }
         }
 
-        int affectedCount = 0;
+        int affectedCount = 0, internalDirtyCount = 0;
         var affected = _affectedBuffer;
         for (int cid = 0; cid < clusterCount; cid++)
         {
             byte flags = (byte)(_dirty[cid] | _workFlags[cid]);
             _workFlags[cid] = flags;
             if ((flags & (DirtyInternal | DirtySelfBoundary)) != 0)
+            {
                 affected[affectedCount++] = cid;
+                if ((flags & DirtyInternal) != 0) internalDirtyCount++;
+            }
         }
 
-        if (affectedCount >= 8 && h.ParallelExecutor.ConcurrencyLevel > 1)
+        if ((affectedCount >= 8 || internalDirtyCount >= 2) && h.ParallelExecutor.ConcurrencyLevel > 1)
             RebuildAffectedParallel(h, affectedCount);
         else
             for (int i = 0; i < affectedCount; i++)
@@ -274,6 +252,52 @@ internal sealed class L2LowerBoundGraph
         {
             int k = active[ki];
             int kRow = k * n;
+            if (useAvx2 && n == 128)
+            {
+                // Hold the entire 128-ushort kRow (256 bytes) in 8 YMM registers across all b-rows
+                // and compute maxKRow in the same pass without a separate row scan.
+                var k0 = Vector256.LoadUnsafe(ref uRef, (nuint)(kRow + 0));
+                var k1 = Vector256.LoadUnsafe(ref uRef, (nuint)(kRow + 16));
+                var k2 = Vector256.LoadUnsafe(ref uRef, (nuint)(kRow + 32));
+                var k3 = Vector256.LoadUnsafe(ref uRef, (nuint)(kRow + 48));
+                var k4 = Vector256.LoadUnsafe(ref uRef, (nuint)(kRow + 64));
+                var k5 = Vector256.LoadUnsafe(ref uRef, (nuint)(kRow + 80));
+                var k6 = Vector256.LoadUnsafe(ref uRef, (nuint)(kRow + 96));
+                var k7 = Vector256.LoadUnsafe(ref uRef, (nuint)(kRow + 112));
+
+                var m01 = Avx2.Max(Vector256.AndNot(k0, Vector256.Equals(k0, vInf)), Vector256.AndNot(k1, Vector256.Equals(k1, vInf)));
+                var m23 = Avx2.Max(Vector256.AndNot(k2, Vector256.Equals(k2, vInf)), Vector256.AndNot(k3, Vector256.Equals(k3, vInf)));
+                var m45 = Avx2.Max(Vector256.AndNot(k4, Vector256.Equals(k4, vInf)), Vector256.AndNot(k5, Vector256.Equals(k5, vInf)));
+                var m67 = Avx2.Max(Vector256.AndNot(k6, Vector256.Equals(k6, vInf)), Vector256.AndNot(k7, Vector256.Equals(k7, vInf)));
+                var vMax = Avx2.Max(Avx2.Max(m01, m23), Avx2.Max(m45, m67));
+                var m8 = Vector128.Max(vMax.GetLower(), vMax.GetUpper());
+                m8 = Vector128.Max(m8, Sse2.ShiftRightLogical128BitLane(m8, 8));
+                m8 = Vector128.Max(m8, Sse2.ShiftRightLogical128BitLane(m8, 4));
+                m8 = Vector128.Max(m8, Sse2.ShiftRightLogical128BitLane(m8, 2));
+                int maxK = m8.ToScalar();
+                if (maxK == 0) continue;
+
+                for (int bi = 0; bi < count; bi++)
+                {
+                    int b = active[bi];
+                    if (b == k) continue;
+                    int bRow = b * 128;
+                    ushort dbk = Unsafe.Add(ref uRef, bRow + k);
+                    if (dbk == ushort.MaxValue) continue;
+                    if (dbk + maxK >= ushort.MaxValue) return false;
+                    var vDbk = Vector256.Create(dbk);
+                    Vector256.StoreUnsafe(Avx2.Min(Vector256.LoadUnsafe(ref uRef, (nuint)(bRow + 0)), Avx2.AddSaturate(vDbk, k0)), ref uRef, (nuint)(bRow + 0));
+                    Vector256.StoreUnsafe(Avx2.Min(Vector256.LoadUnsafe(ref uRef, (nuint)(bRow + 16)), Avx2.AddSaturate(vDbk, k1)), ref uRef, (nuint)(bRow + 16));
+                    Vector256.StoreUnsafe(Avx2.Min(Vector256.LoadUnsafe(ref uRef, (nuint)(bRow + 32)), Avx2.AddSaturate(vDbk, k2)), ref uRef, (nuint)(bRow + 32));
+                    Vector256.StoreUnsafe(Avx2.Min(Vector256.LoadUnsafe(ref uRef, (nuint)(bRow + 48)), Avx2.AddSaturate(vDbk, k3)), ref uRef, (nuint)(bRow + 48));
+                    Vector256.StoreUnsafe(Avx2.Min(Vector256.LoadUnsafe(ref uRef, (nuint)(bRow + 64)), Avx2.AddSaturate(vDbk, k4)), ref uRef, (nuint)(bRow + 64));
+                    Vector256.StoreUnsafe(Avx2.Min(Vector256.LoadUnsafe(ref uRef, (nuint)(bRow + 80)), Avx2.AddSaturate(vDbk, k5)), ref uRef, (nuint)(bRow + 80));
+                    Vector256.StoreUnsafe(Avx2.Min(Vector256.LoadUnsafe(ref uRef, (nuint)(bRow + 96)), Avx2.AddSaturate(vDbk, k6)), ref uRef, (nuint)(bRow + 96));
+                    Vector256.StoreUnsafe(Avx2.Min(Vector256.LoadUnsafe(ref uRef, (nuint)(bRow + 112)), Avx2.AddSaturate(vDbk, k7)), ref uRef, (nuint)(bRow + 112));
+                }
+                continue;
+            }
+
             int maxKRow;
             if (useAvx2)
             {
@@ -378,10 +402,6 @@ internal sealed class L2LowerBoundGraph
         var block = Blocks[cid].Internal;
         block.NonEmptyRowsLow = nonEmptyLow;
         block.NonEmptyRowsHigh = nonEmptyHigh;
-        block.PackedInternal = Array.Empty<uint>();
-        block.Target = Array.Empty<ushort>();
-        block.Weight = Array.Empty<int>();
-        Array.Clear(block.Offset);
         block.DenseInternalWide = Array.Empty<int>();
 
         if ((nonEmptyLow | nonEmptyHigh) == 0)
@@ -499,10 +519,6 @@ internal sealed class L2LowerBoundGraph
 
         block.NonEmptyRowsLow = nonEmptyLow;
         block.NonEmptyRowsHigh = nonEmptyHigh;
-        block.PackedInternal = Array.Empty<uint>();
-        block.Target = Array.Empty<ushort>();
-        block.Weight = Array.Empty<int>();
-        Array.Clear(block.Offset);
 
         if ((nonEmptyLow | nonEmptyHigh) == 0)
         {
@@ -647,99 +663,5 @@ internal sealed class L2LowerBoundGraph
         }
         targets.AsSpan(0, write).CopyTo(destination.Target);
         weights.AsSpan(0, write).CopyTo(destination.Weight);
-    }
-
-    // Remove only edges with a two-edge witness in the original matrix. Each
-    // witness edge has strictly smaller positive cost, so simultaneous removal
-    // preserves every shortest distance. No all-pairs metric closure is needed.
-    internal void Sparsify(int[] matrix, ReadOnlySpan<int> active) => Sparsify(matrix, active, _serialScratch);
-
-    private void Sparsify(int[] matrix, ReadOnlySpan<int> active, BuildScratch scratch)
-    {
-        if (Avx2.IsSupported && active.Length >= 32 &&
-            !matrix.AsSpan().ContainsAnyInRange((int)ushort.MaxValue, int.MaxValue - 1))
-            SparsifyNarrow(matrix, active, scratch);
-        else
-            SparsifyWide(matrix, active, scratch);
-    }
-
-    private void SparsifyNarrow(int[] matrix, ReadOnlySpan<int> active, BuildScratch scratch)
-    {
-        scratch.EnsureWitnessCapacity(matrix.Length);
-        var distance = scratch.WitnessScratch;
-        var transpose = scratch.WitnessTranspose;
-        for (int a = 0; a < _groups; a++)
-            for (int b = 0; b < _groups; b++)
-            {
-                ushort value = (ushort)Math.Min(matrix[a * _groups + b], ushort.MaxValue);
-                distance[a * _groups + b] = value;
-                transpose[b * _groups + a] = value;
-            }
-
-        ref ushort rows = ref MemoryMarshal.GetArrayDataReference(distance);
-        ref ushort columns = ref MemoryMarshal.GetArrayDataReference(transpose);
-        foreach (int a in active)
-            foreach (int b in active)
-            {
-                int row = a * _groups, index = row + b, weight = matrix[index];
-                if (weight == int.MaxValue) continue;
-                int column = b * _groups;
-                var limit = Vector256.Create((ushort)weight);
-                for (int k = 0; k < _groups; k += Vector256<ushort>.Count)
-                {
-                    // 65535 remains greater than every finite comparison limit,
-                    // including when a finite sum saturates at that value.
-                    var via = Avx2.AddSaturate(Vector256.LoadUnsafe(ref rows, (nuint)(row + k)),
-                        Vector256.LoadUnsafe(ref columns, (nuint)(column + k)));
-                    if (Avx2.MoveMask(Vector256.Equals(Avx2.Min(via, limit), via).AsSByte()) == 0) continue;
-                    matrix[index] = int.MaxValue;
-                    break;
-                }
-            }
-    }
-
-    private void SparsifyWide(int[] matrix, ReadOnlySpan<int> active, BuildScratch scratch)
-    {
-        // An entire 128x128 cluster at cost 31 is far below this finite sentinel.
-        const int Infinity = int.MaxValue / 4;
-        // Share scratch with the narrow path. Grow once if this graph needs wide values.
-        scratch.EnsureWitnessCapacity(matrix.Length * 2);
-        var distance = MemoryMarshal.Cast<ushort, int>(scratch.WitnessScratch.AsSpan());
-        var transpose = MemoryMarshal.Cast<ushort, int>(scratch.WitnessTranspose.AsSpan());
-        for (int a = 0; a < _groups; a++)
-            for (int b = 0; b < _groups; b++)
-            {
-                int value = matrix[a * _groups + b];
-                value = value == int.MaxValue ? Infinity : value;
-                distance[a * _groups + b] = value;
-                transpose[b * _groups + a] = value;
-            }
-        ref int rows = ref MemoryMarshal.GetReference(distance);
-        ref int columns = ref MemoryMarshal.GetReference(transpose);
-        foreach (int a in active)
-            foreach (int b in active)
-            {
-                int index = a * _groups + b, weight = matrix[index];
-                if (weight == int.MaxValue) continue;
-                if (Vector256.IsHardwareAccelerated && active.Length >= 32)
-                {
-                    var limit = Vector256.Create(weight);
-                    for (int k = 0; k < _groups; k += 8)
-                    {
-                        var via = Vector256.LoadUnsafe(ref rows, (nuint)(a * _groups + k))
-                            + Vector256.LoadUnsafe(ref columns, (nuint)(b * _groups + k));
-                        if (Vector256.ExtractMostSignificantBits(Vector256.LessThanOrEqual(via, limit)) == 0) continue;
-                        matrix[index] = int.MaxValue;
-                        break;
-                    }
-                }
-                else
-                    foreach (int k in active)
-                        if (distance[a * _groups + k] + transpose[b * _groups + k] <= weight)
-                        {
-                            matrix[index] = int.MaxValue;
-                            break;
-                        }
-            }
     }
 }

@@ -244,26 +244,24 @@ public sealed partial class HpaStar2Level
         Span<byte> tmpLx = stackalloc byte[L1ClusterTable.MaxK];
         Span<byte> tmpLy = stackalloc byte[L1ClusterTable.MaxK];
         Span<byte> tmpSides = stackalloc byte[L1ClusterTable.MaxK];
-        Span<byte> tmpOffs = stackalloc byte[L1ClusterTable.MaxK];
         Span<int> tmpGx = stackalloc int[L1ClusterTable.MaxK];
         Span<int> tmpGy = stackalloc int[L1ClusterTable.MaxK];
         Span<int> pairKey = stackalloc int[Cs1];
 
         if (t.Y0 > 0)
-            ScanL1Side(t, Side.Top, FillRow(t.X0, t.X1, t.Y0, -1, pairKey), pairKey, t.X0, t.Y0, true, _entranceSpacing, tmpLx, tmpLy, tmpSides, tmpOffs, tmpGx, tmpGy);
+            ScanL1Side(t, Side.Top, FillRow(t.X0, t.X1, t.Y0, -1, pairKey), pairKey, t.X0, t.Y0, true, _entranceSpacing, tmpLx, tmpLy, tmpSides, tmpGx, tmpGy);
         if (t.X1 < W)
-            ScanL1Side(t, Side.Right, FillCol(t.X1 - 1, t.Y0, t.Y1, +1, pairKey), pairKey, t.X1 - 1, t.Y0, false, _entranceSpacing, tmpLx, tmpLy, tmpSides, tmpOffs, tmpGx, tmpGy);
+            ScanL1Side(t, Side.Right, FillCol(t.X1 - 1, t.Y0, t.Y1, +1, pairKey), pairKey, t.X1 - 1, t.Y0, false, _entranceSpacing, tmpLx, tmpLy, tmpSides, tmpGx, tmpGy);
         if (t.Y1 < H)
-            ScanL1Side(t, Side.Bottom, FillRow(t.X0, t.X1, t.Y1 - 1, +1, pairKey), pairKey, t.X0, t.Y1 - 1, true, _entranceSpacing, tmpLx, tmpLy, tmpSides, tmpOffs, tmpGx, tmpGy);
+            ScanL1Side(t, Side.Bottom, FillRow(t.X0, t.X1, t.Y1 - 1, +1, pairKey), pairKey, t.X0, t.Y1 - 1, true, _entranceSpacing, tmpLx, tmpLy, tmpSides, tmpGx, tmpGy);
         if (t.X0 > 0)
-            ScanL1Side(t, Side.Left, FillCol(t.X0, t.Y0, t.Y1, -1, pairKey), pairKey, t.X0, t.Y0, false, _entranceSpacing, tmpLx, tmpLy, tmpSides, tmpOffs, tmpGx, tmpGy);
+            ScanL1Side(t, Side.Left, FillCol(t.X0, t.Y0, t.Y1, -1, pairKey), pairKey, t.X0, t.Y0, false, _entranceSpacing, tmpLx, tmpLy, tmpSides, tmpGx, tmpGy);
 
         int k = t.K;
         t.EnsureEntranceCapacity();
         tmpLx[..k].CopyTo(t.Lx);
         tmpLy[..k].CopyTo(t.Ly);
         tmpSides[..k].CopyTo(t.Sides);
-        tmpOffs[..k].CopyTo(t.Offs);
         tmpGx[..k].CopyTo(t.Gx);
         tmpGy[..k].CopyTo(t.Gy);
         t.EnsureLargeCapacity();
@@ -299,17 +297,17 @@ public sealed partial class HpaStar2Level
 
     private void ScanL1Side(
         L1ClusterTable t, Side s, int n, Span<int> pairKey, int bx, int by, bool horiz, int spacing,
-        Span<byte> tmpLx, Span<byte> tmpLy, Span<byte> tmpSides, Span<byte> tmpOffs, Span<int> tmpGx, Span<int> tmpGy)
+        Span<byte> tmpLx, Span<byte> tmpLy, Span<byte> tmpSides, Span<int> tmpGx, Span<int> tmpGy)
     {
         uint mask = SelectEntranceCover(pairKey[..n], spacing, CoverOptions);
         for (int off = 0; off < n; off++)
             if ((mask & (1u << off)) != 0)
-                PutL1(t, s, off, bx, by, horiz, tmpLx, tmpLy, tmpSides, tmpOffs, tmpGx, tmpGy);
+                PutL1(t, s, off, bx, by, horiz, tmpLx, tmpLy, tmpSides, tmpGx, tmpGy);
     }
 
     private static void PutL1(
         L1ClusterTable t, Side s, int off, int bx, int by, bool horiz,
-        Span<byte> tmpLx, Span<byte> tmpLy, Span<byte> tmpSides, Span<byte> tmpOffs, Span<int> tmpGx, Span<int> tmpGy)
+        Span<byte> tmpLx, Span<byte> tmpLy, Span<byte> tmpSides, Span<int> tmpGx, Span<int> tmpGy)
     {
         int gx = horiz ? bx + off : bx;
         int gy = horiz ? by : by + off;
@@ -328,7 +326,6 @@ public sealed partial class HpaStar2Level
         tmpLx[idx] = lx;
         tmpLy[idx] = ly;
         tmpSides[idx] = (byte)(1 << (int)s);
-        tmpOffs[idx] = (byte)off;
         tmpGx[idx] = gx;
         tmpGy[idx] = gy;
         t.Slot[(int)s * 32 + off] = (sbyte)idx;

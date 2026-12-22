@@ -36,7 +36,6 @@ internal sealed class L2LowerBoundSearch
     private int[] _blockStamp = Array.Empty<int>();
     private int _generation, _groupBits, _groupSize;
     internal int Computations { get; private set; }
-    internal long Visits, Edges;
 
     internal L2LowerBoundSearch(int nodeCount)
     {
@@ -123,7 +122,6 @@ internal sealed class L2LowerBoundSearch
         // bound. Settling every remote side of the start cluster wastes work.
         if (start != null) remaining = reached ? 0 : Math.Min(remaining, 1);
         bool advanced = false;
-        bool perf = QueryContext2Level.PerfTicks;
         int groupBits = _groupBits;
         int groupMask = graph.GroupMask;
         int groupSize = _groupSize;
@@ -134,7 +132,6 @@ internal sealed class L2LowerBoundSearch
         while (_count != 0 && (start == null || remaining != 0))
         {
             int u = Pop();
-            if (perf) Visits++;
             advanced = true;
             int clusterIndex = u >> groupBits;
             int local = u & groupMask;
@@ -148,43 +145,15 @@ internal sealed class L2LowerBoundSearch
             var internalBlock = cluster.Internal;
             int groupBase = u - local;
 
-            var dense = internalBlock.DenseInternal;
-            if (dense.Length != 0)
+            // Metric closure inside the supercluster guarantees that any node reached
+            // via an internal edge cannot further improve any vertex in this supercluster.
+            if (Unsafe.Add(ref isEntryRef, u) != 0 && internalBlock.HasDenseRow(local))
             {
-                // Metric closure inside the supercluster guarantees that any node reached
-                // via an internal edge cannot further improve any vertex in this supercluster.
-                if (Unsafe.Add(ref isEntryRef, u) != 0 && internalBlock.HasDenseRow(local))
-                {
-                    if (perf) Edges += groupSize;
+                var dense = internalBlock.DenseInternal;
+                if (dense.Length != 0)
                     RelaxDenseInternal(dense, groupBase, local * groupSize, groupSize, du);
-                }
-            }
-            else if (internalBlock.DenseInternalWide.Length != 0)
-            {
-                if (Unsafe.Add(ref isEntryRef, u) != 0 && internalBlock.HasDenseRow(local))
-                {
-                    if (perf) Edges += groupSize;
+                else if (internalBlock.DenseInternalWide.Length != 0)
                     RelaxDenseInternalWide(internalBlock.DenseInternalWide, groupBase, local * groupSize, groupSize, du);
-                }
-            }
-            else
-            {
-                // Fallback for manually populated non-closed blocks (unit tests).
-                int first = internalBlock.Offset[local], end = internalBlock.Offset[local + 1];
-                if (perf) Edges += end - first;
-                var packed = internalBlock.PackedInternal;
-                if (packed.Length != 0)
-                {
-                    for (int edge = first; edge < end; edge++)
-                    {
-                        uint value = packed[edge];
-                        int target = groupBase | (int)(value & L2LowerBoundGraph.EdgeBlock.InternalTargetMask);
-                        RelaxInitialized(target, du + (int)(value >> L2LowerBoundGraph.EdgeBlock.InternalTargetBits), 1);
-                    }
-                }
-                else
-                    for (int edge = first; edge < end; edge++)
-                        RelaxInitialized(internalBlock.Target[edge], du + internalBlock.Weight[edge], 1);
             }
 
             uint single = Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(cluster.SingleBoundary), local);
@@ -192,14 +161,12 @@ internal sealed class L2LowerBoundSearch
             {
                 if (single != uint.MaxValue)
                 {
-                    if (perf) Edges++;
                     Relax((int)(single & 0xFFFF), du + (int)(single >> 16));
                 }
                 else
                 {
                     var boundary = cluster.Boundary;
                     int bFirst = boundary.Offset[local], bEnd = boundary.Offset[local + 1];
-                    if (perf) Edges += bEnd - bFirst;
                     ref ushort bTargets = ref MemoryMarshal.GetArrayDataReference(boundary.Target);
                     ref int bWeights = ref MemoryMarshal.GetArrayDataReference(boundary.Weight);
                     for (int edge = bFirst; edge < bEnd; edge++)

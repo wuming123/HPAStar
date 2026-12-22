@@ -495,7 +495,6 @@ public static class DifferentialUpdateTest {
             Check(ta.Lx.AsSpan(0, ta.K).SequenceEqual(tb.Lx.AsSpan(0, tb.K)), $"{tag} L1[{c}].Lx");
             Check(ta.Ly.AsSpan(0, ta.K).SequenceEqual(tb.Ly.AsSpan(0, tb.K)), $"{tag} L1[{c}].Ly");
             Check(ta.Sides.AsSpan(0, ta.K).SequenceEqual(tb.Sides.AsSpan(0, tb.K)), $"{tag} L1[{c}].Sides");
-            Check(ta.Offs.AsSpan(0, ta.K).SequenceEqual(tb.Offs.AsSpan(0, tb.K)), $"{tag} L1[{c}].Offs");
             Check(ta.Slot.AsSpan().SequenceEqual(tb.Slot), $"{tag} L1[{c}].Slot");
             Check(ta.DistSpan.SequenceEqual(tb.DistSpan), $"{tag} L1[{c}].Dist");
             Check(ta.NibbleSpan.SequenceEqual(tb.NibbleSpan), $"{tag} L1[{c}].NibbleFlowField");

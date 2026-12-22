@@ -24,8 +24,6 @@ public sealed partial class QueryContext2Level
     private bool _useAdvancedHeuristic;
     internal long TicksLowerBound;
     internal int LowerBoundComputations => _lowerSearch?.Computations ?? 0;
-    internal long LowerVisits => _lowerSearch?.Visits ?? 0;
-    internal long LowerEdges => _lowerSearch?.Edges ?? 0;
 
     private int _absSearchId2, _absSearchId1, _localSearchId;
     private readonly int[] _lParent = new int[Cs1 * Cs1];
@@ -41,8 +39,17 @@ public sealed partial class QueryContext2Level
     private int[] _heapIdx2 = Array.Empty<int>();
     private int[] _scStamp = Array.Empty<int>();
 
-    /// <summary>查询侧加权 A* 的启发式倍数（百分比）；105 = 1.05。100 为严格最优。</summary>
-    internal static int HeuristicWeightPercent = 105;
+    private static int _heuristicWeightPercent = 105;
+    /// <summary>查询侧加权 A* 的启发式倍数（百分比，最小 100）；100 为抽象图严格最优，105 = 1.05。</summary>
+    public static int HeuristicWeightPercent
+    {
+        get => _heuristicWeightPercent;
+        set
+        {
+            if (value < 100) throw new ArgumentOutOfRangeException(nameof(value), "HeuristicWeightPercent must be >= 100.");
+            _heuristicWeightPercent = value;
+        }
+    }
     private readonly InsDataL2 _insS2 = new(), _insG2 = new();
     private int _cachedGoalCell = -1;
     private long _cachedGoalRevision;
@@ -55,7 +62,6 @@ public sealed partial class QueryContext2Level
 
     private int[] _rawPathBuffer = Array.Empty<int>();
     private int _rawPathLen;
-    private bool _rawIsDirect;
 
     // 逐格记录转折点。_turnSeg[k] 是从第 k 个转折点到下一个的步数。
     private int[] _turnBuf = Array.Empty<int>();
@@ -81,7 +87,7 @@ public sealed partial class QueryContext2Level
     // 记录 L2 簇内松弛的耗时和工作量。
     internal static bool PerfTicks;
     internal long TicksL2Intra;
-    internal long L2Searches, L2AbsNodes;
+    internal long L2Searches;
 
     // 复现回退时输出 L2 抽象搜索状态。
     internal static bool DebugAbs;
@@ -197,14 +203,13 @@ public sealed partial class QueryContext2Level
             return true;
         }
 
-        _rawIsDirect = false;
         ResetTurns();
         var r = TryFindPathCore(sx, sy, gx, gy, s, g);
         if (r == PathResult.Found)
         {
             FinishTurns();
             int rawLen = TotalRawLen();
-            if (SmoothPaths && _h.HasUnitCostCells && !_rawIsDirect && rawLen > 3)
+            if (SmoothPaths && _h.HasUnitCostCells && rawLen > 3)
             {
                 bool perf = PerfTicks;
                 long ts = perf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;

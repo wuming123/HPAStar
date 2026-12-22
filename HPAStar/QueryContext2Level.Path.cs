@@ -127,7 +127,7 @@ public sealed partial class QueryContext2Level
         // 参考平滑直接读取记录的原路径。
         var rawSpan = new ReadOnlySpan<int>(_rawPathBuffer, 0, _rawPathLen);
         var reference = new List<int>(Math.Max(4, _rawPathLen));
-        if (SmoothPaths && !_rawIsDirect && _rawPathLen > 3)
+        if (SmoothPaths && _rawPathLen > 3)
             PathSmoother.SmoothSpan(_h, W, rawSpan, reference, _smoothTurns);
         else
         {
@@ -153,7 +153,6 @@ public sealed partial class QueryContext2Level
 
     private void StitchL2Path(int absN2, int sx, int sy, int gx, int gy)
     {
-        L2AbsNodes += absN2;
         PushPathCell(sy * W + sx);
         for (int k = 1; k < absN2; k++)
         {

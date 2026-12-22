@@ -27,8 +27,6 @@ public sealed partial class HpaStar2Level
 
         public L2RowBuffers() { }
 
-        public L2RowBuffers(int totalL1) => Ensure(totalL1);
-
         public void Ensure(int totalL1)
         {
             totalL1 = (totalL1 + 127) & ~127;
@@ -48,14 +46,14 @@ public sealed partial class HpaStar2Level
     }
 
     private void RunL2Rows(L2SuperClusterTable sc, L2BuildGraph graph, bool parallel,
-        bool[]? needs, int[]? rows, int count, bool useBuckets = false, bool[]? changedRows = null)
+        int[]? rows, int count, bool useBuckets = false, bool[]? changedRows = null)
     {
         // Fast path for in-place repair batches on large supercluster matrices (>~192 KiB):
         // preload old distances via blocked-transpose scan and skip writeback on unchanged rows.
         if (ReferenceEquals(sc, graph.Previous) && count >= 4 &&
             sc.K * sc.TotalL1Nodes >= 96 * 1024 && graph.Decreased.Count <= 2 * sc.TotalL1Nodes)
         {
-            RunL2RowsInPlaceRepair(sc, graph, parallel, needs, rows, count, useBuckets, changedRows);
+            RunL2RowsInPlaceRepair(sc, graph, parallel, rows, count, useBuckets, changedRows);
             return;
         }
 
@@ -91,7 +89,6 @@ public sealed partial class HpaStar2Level
                 for (int index = startIdx; index < end; index++)
                 {
                     int row = rows == null ? index : rows[index];
-                    if (needs != null && !needs[row]) { buffer.InputOffsets[index - startIdx] = -1; continue; }
                     int oldRow = graph.PreviousRows[sc.L2EntToFlatL1[row]];
                     if (oldRow < 0) { buffer.InputOffsets[index - startIdx] = -1; continue; }
                     buffer.InputRows[preloadCount] = oldRow;
@@ -103,7 +100,7 @@ public sealed partial class HpaStar2Level
                     int neededInput = preloadCount * inputStride;
                     if (buffer.Input.Length < neededInput)
                         buffer.Input = new int[block * (buffer.Dist.Length + 16)];
-                    PreloadRemappedRepairBlock(graph.Previous!, graph.OldToNew, total, inputStride, preloadCount, buffer);
+                    PreloadRemappedRepairBlock(graph.Previous!, graph.OldToNew, inputStride, preloadCount, buffer);
                 }
                 else
                     preloadCount = 0;
@@ -111,7 +108,6 @@ public sealed partial class HpaStar2Level
             for (int index = startIdx; index < end; index++)
             {
                 int row = rows == null ? index : rows[index];
-                if (needs != null && !needs[row]) continue;
                 int outputOffset = staged ? written * total : -1;
                 int inputOffset = preloadCount > 0 ? buffer.InputOffsets[index - startIdx] : -1;
                 if (!TryRepairL2RowCore(sc, graph, row, buffer, outputOffset, inputOffset, out bool unchanged))
@@ -188,7 +184,7 @@ public sealed partial class HpaStar2Level
     }
 
     private void RunL2RowsInPlaceRepair(L2SuperClusterTable sc, L2BuildGraph graph, bool parallel,
-        bool[]? needs, int[]? rows, int count, bool useBuckets, bool[]? changedRows = null)
+        int[]? rows, int count, bool useBuckets, bool[]? changedRows = null)
     {
         bool compact = sc.CompactDistances.Length != 0;
         int block = 16;
@@ -214,11 +210,6 @@ public sealed partial class HpaStar2Level
             for (int index = startIdx; index < end; index++)
             {
                 int row = rows == null ? index : rows[index];
-                if (needs != null && !needs[row])
-                {
-                    buffer.InputOffsets[index - startIdx] = -1;
-                    continue;
-                }
                 buffer.InputRows[preloadCount] = row;
                 buffer.InputOffsets[index - startIdx] = preloadCount * inputStride;
                 preloadCount++;
@@ -236,7 +227,6 @@ public sealed partial class HpaStar2Level
             for (int index = startIdx; index < end; index++)
             {
                 int row = rows == null ? index : rows[index];
-                if (needs != null && !needs[row]) continue;
                 int outputOffset = written * total;
                 int inputOffset = preloadCount > 0 ? buffer.InputOffsets[index - startIdx] : -1;
                 if (!TryRepairL2RowCore(sc, graph, row, buffer, outputOffset, inputOffset, out bool unchanged))
@@ -310,7 +300,7 @@ public sealed partial class HpaStar2Level
     }
 
     private static void PreloadRemappedRepairBlock(
-        L2SuperClusterTable old, int[] oldToNew, int newTotal, int inputStride, int count, L2RowBuffers buffer)
+        L2SuperClusterTable old, int[] oldToNew, int inputStride, int count, L2RowBuffers buffer)
     {
         int oldK = old.K, oldTotal = old.TotalL1Nodes;
         var input = buffer.Input;

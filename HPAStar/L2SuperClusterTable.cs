@@ -142,19 +142,6 @@ internal sealed class L2SuperClusterTable {
         }
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal void WriteAdjacencyEdge(int index, int target, int weight)
-    {
-        var packed = PackedAdjacency;
-        if (packed.Length != 0)
-            packed[index] = ((uint)weight << AdjTargetBits) | (uint)target;
-        else
-        {
-            AdjTarget[index] = (short)target;
-            AdjWeight[index] = weight;
-        }
-    }
-
     internal bool AdjacencyEqual(L2SuperClusterTable other)
     {
         int count = AdjOffset[K];

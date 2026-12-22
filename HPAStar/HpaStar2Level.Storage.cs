@@ -11,7 +11,7 @@ public sealed partial class HpaStar2Level
             foreach (var t in L1Tables)
             {
                 long cells = (long)t.K * t.Area;
-                l1 += 12L * t.K + 128 + 2L * t.K * t.K + (t.IsOpenUniform ? 0 : (cells + 1) / 2)
+                l1 += 11L * t.K + 128 + 2L * t.K * t.K + (t.IsOpenUniform ? 0 : (cells + 1) / 2)
                     + (t.K > 0 ? 2L * t.Area : 0);
                 l1Capacity += t.BufferBytes;
             }
@@ -37,7 +37,7 @@ public sealed partial class HpaStar2Level
             {
                 int cells = t.K * t.Area;
                 t.Lx = Trim(t.Lx, t.K); t.Ly = Trim(t.Ly, t.K);
-                t.Sides = Trim(t.Sides, t.K); t.Offs = Trim(t.Offs, t.K);
+                t.Sides = Trim(t.Sides, t.K);
                 t.Gx = Trim(t.Gx, t.K); t.Gy = Trim(t.Gy, t.K);
                 t.Dist = Trim(t.Dist, t.K * t.K);
                 t.NibbleFlowField = Trim(t.NibbleFlowField, t.IsOpenUniform ? 0 : (cells + 1) / 2);

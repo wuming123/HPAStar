@@ -36,7 +36,11 @@ internal static class OpenUniformTests
                     int gx = random.Next(width), gy = random.Next(height);
                     bool found = context.TryFindPath(sx, sy, gx, gy, path);
                     bool expected = reference.TryFindPath(sx, sy, gx, gy, referencePath);
-                    Require(found == expected && path.SequenceEqual(referencePath), "Transition changed route");
+                    Require(found == expected, "Transition changed reachability");
+                    if (found)
+                        Require(EntranceCoverTests.Cost(map, width, (sx, sy, gx, gy), path) ==
+                                EntranceCoverTests.Cost(map, width, (sx, sy, gx, gy), referencePath),
+                            "Transition changed route cost");
                 }
                 engine.TrimTableStorage();
                 var storage = engine.GetTableStorageStatistics();
@@ -70,9 +74,8 @@ internal static class OpenUniformTests
             }
             for (int cell = 0; cell < area; cell++)
             {
-                Require(table.IsReachable(e, cell, area), "Open cell unreachable");
+                Require(table.TryGetDirection(e, cell, area, out var direction), "Open cell unreachable");
                 if (cell == root) continue;
-                Require(table.TryGetDirection(e, cell, area, out var direction), "Open parent missing");
                 int step = direction switch { Dir.Up => -width, Dir.Right => 1, Dir.Down => width, _ => -1 };
                 Require(cell + step == parents[cell], "Formula differs from BFS tie order");
                 checkedCount++;

@@ -12,7 +12,6 @@ internal static class HeuristicTests
     public static void Run()
     {
         CheckBoundaryDeduplication();
-        CheckSparsificationWidths();
         CheckMaximumAuxiliaryIndex();
         CheckFlowQueues();
         CheckNetUpdates();
@@ -52,70 +51,21 @@ internal static class HeuristicTests
         Console.WriteLine("Boundary deduplication retains each row's first minimum edge order: PASS");
     }
 
-    private static void CheckSparsificationWidths()
-    {
-        var rng = new Random(7481);
-        for (int shift = 2; shift <= 5; shift++)
-        {
-            var graph = new L2LowerBoundGraph(1, shift);
-            int groups = graph.GroupMask + 1;
-            foreach (bool sparse in new[] { false, true })
-                foreach (bool allowWide in new[] { false, true })
-                {
-                    int[] active = Enumerable.Range(0, groups).Where(i => !sparse || (i & 1) == 0).ToArray();
-                    var matrix = new int[groups * groups];
-                    Array.Fill(matrix, int.MaxValue);
-                    foreach (int a in active)
-                        foreach (int b in active)
-                            if (a != b && rng.Next(3) == 0)
-                                matrix[a * groups + b] = rng.Next(1, allowWide ? 150_000 : 65_535);
-
-                    // Isolate these rows to exercise equality, saturation and the sentinel.
-                    foreach (int a in active.AsSpan(0, 8))
-                        for (int b = 0; b < groups; b++)
-                        {
-                            matrix[a * groups + b] = int.MaxValue;
-                            matrix[b * groups + a] = int.MaxValue;
-                        }
-                    void Edge(int a, int b, int w) => matrix[active[a] * groups + active[b]] = w;
-                    Edge(0, 1, 32_767);
-                    Edge(1, 2, 32_767);
-                    Edge(0, 2, 65_534);
-                    Edge(3, 4, 32_768);
-                    Edge(4, 5, 32_767);
-                    Edge(3, 5, 65_534);
-                    Edge(6, 7, allowWide ? 65_535 : 65_534);
-
-                    var expected = (int[])matrix.Clone();
-                    foreach (int a in active)
-                        foreach (int b in active)
-                        {
-                            int direct = matrix[a * groups + b];
-                            if (direct == int.MaxValue) continue;
-                            foreach (int k in active)
-                                if ((long)matrix[a * groups + k] + matrix[k * groups + b] <= direct)
-                                {
-                                    expected[a * groups + b] = int.MaxValue;
-                                    break;
-                                }
-                        }
-                    graph.Sparsify(matrix, active);
-                    Require(matrix.AsSpan().SequenceEqual(expected), $"Sparsify width/reference mismatch, {shift}, {allowWide}, {sparse}");
-                }
-        }
-        Console.WriteLine("Sparsification matches the wide reference at equality, saturation, missing edges and wide costs: PASS");
-    }
-
     private static void CheckMaximumAuxiliaryIndex()
     {
         var graph = new L2LowerBoundGraph(256, 2);
         const int physicalBase = 255 * 512;
+        const int groups = 128;
         graph.NodeGroup[physicalBase] = 32767;
         graph.NodeGroup[physicalBase + 1] = 32766;
         graph.NodeGroup[physicalBase + 2] = 32765;
         var block = graph.Blocks[255].Internal;
-        block.Offset[126] = 2; block.Offset[127] = block.Offset[128] = 3;
-        block.Target = [32767, 32766, 32767]; block.Weight = [1, 2, 1];
+        block.DenseInternalWide = new int[groups * groups];
+        Array.Fill(block.DenseInternalWide, int.MaxValue);
+        block.DenseInternalWide[125 * groups + 127] = 1;
+        block.DenseInternalWide[125 * groups + 126] = 2;
+        block.DenseInternalWide[126 * groups + 127] = 1;
+        block.NonEmptyRowsHigh = (1UL << (125 - 64)) | (1UL << (126 - 64));
         var goal = new InsDataL2 { Cid = 255, ECount = 3 };
         goal.EIdx[0] = 0; goal.Ed[0] = 200000;
         goal.EIdx[1] = 1; goal.Ed[1] = 210000;
@@ -124,13 +74,12 @@ internal static class HeuristicTests
         search.Prepare(graph, goal, 0, 0);
         Require(search.Bound(32767) == 70001 && search.Bound(32766) == 70002 && search.Bound(32765) == 70000,
             "Maximum group id or high-cost decrease-key failed");
-        block.PackedInternal = [
-            (1u << L2LowerBoundGraph.EdgeBlock.InternalTargetBits) | 127u,
-            (2u << L2LowerBoundGraph.EdgeBlock.InternalTargetBits) | 126u,
-            (1u << L2LowerBoundGraph.EdgeBlock.InternalTargetBits) | 127u
-        ];
-        block.Target = [];
-        block.Weight = [];
+        block.DenseInternalWide = [];
+        block.DenseInternal = new ushort[groups * groups];
+        Array.Fill(block.DenseInternal, ushort.MaxValue);
+        block.DenseInternal[125 * groups + 127] = 1;
+        block.DenseInternal[125 * groups + 126] = 2;
+        block.DenseInternal[126 * groups + 127] = 1;
         // Request group 127 in the last supercluster; exercise the upper mask bit.
         var start = new InsDataL2 { Cid = 255, ECount = 1 };
         typeof(L2LowerBoundSearch).GetField("_generation", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(search, int.MaxValue);
@@ -312,18 +261,9 @@ internal static class HeuristicTests
                     if (w != int.MaxValue) visit(groupBase | j, w);
                 }
             }
-            else
-                for (int e = internalBlock.Offset[local]; e < internalBlock.Offset[local + 1]; e++)
-                {
-                    internalBlock.ReadEdge(e, groupBase, out int target, out int weight);
-                    visit(target, weight);
-                }
             var boundary = cluster.Boundary;
             for (int e = boundary.Offset[local]; e < boundary.Offset[local + 1]; e++)
-            {
-                boundary.ReadEdge(e, groupBase, out int target, out int weight);
-                visit(target, weight);
-            }
+                visit(boundary.Target[e], boundary.Weight[e]);
         }
         while (queue.TryDequeue(out int u, out int du))
         {

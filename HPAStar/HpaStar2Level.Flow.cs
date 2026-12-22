@@ -228,7 +228,9 @@ public sealed partial class HpaStar2Level
                 int capacityK = t.ReserveUpdateCapacity ? Math.Min(L1ClusterTable.MaxK, (t.K + 7) & ~7) : t.K;
                 t.NibbleFlowField = GC.AllocateUninitializedArray<byte>((area * capacityK + 1) >> 1);
             }
-            t.NibbleFlowField.AsSpan(0, nibbleCount).Clear();
+            // Even-area rows are byte-aligned and cleared per recomputed row inside RunFlowRow
+            // so reused rows avoid a redundant full-table clear before CopyTo.
+            if ((area & 1) != 0) t.NibbleFlowField.AsSpan(0, nibbleCount).Clear();
         }
         if (t.LocalCosts.Length < area) t.LocalCosts = new byte[area];
         if (t.LocalDirections.Length < area) t.LocalDirections = new byte[area];
@@ -255,6 +257,7 @@ public sealed partial class HpaStar2Level
         var field = t.NibbleFlowField;
         var validDirs = ctx.ValidDirs;
 
+        if ((area & 1) == 0) field.AsSpan(eBase >> 1, area >> 1).Clear();
         scratch.AsSpan(scratchOffset, area).Fill(ushort.MaxValue);
         ref ushort scratchBase = ref scratch[scratchOffset];
         int root = t.Ly[e] * bw + t.Lx[e];

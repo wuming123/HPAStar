@@ -7,7 +7,7 @@ internal sealed class L1ClusterTable
 {
     public const int MaxK = 128;
     public int Cid, X0, Y0, X1, Y1, K;
-    public byte[] Lx = Array.Empty<byte>(), Ly = Array.Empty<byte>(), Sides = Array.Empty<byte>(), Offs = Array.Empty<byte>();
+    public byte[] Lx = Array.Empty<byte>(), Ly = Array.Empty<byte>(), Sides = Array.Empty<byte>();
     public int[] Gx = Array.Empty<int>(), Gy = Array.Empty<int>();
     public readonly sbyte[] Slot = new sbyte[128];
     public ushort[] Dist = Array.Empty<ushort>();
@@ -23,10 +23,10 @@ internal sealed class L1ClusterTable
         if (Lx.Length >= K) return;
         int capacity = ReserveUpdateCapacity ? Math.Min(MaxK, (K + 7) & ~7) : K;
         Lx = new byte[capacity]; Ly = new byte[capacity];
-        Sides = new byte[capacity]; Offs = new byte[capacity];
+        Sides = new byte[capacity];
         Gx = new int[capacity]; Gy = new int[capacity];
     }
-    internal long BufferBytes => Lx.Length + Ly.Length + Sides.Length + Offs.Length + Slot.Length
+    internal long BufferBytes => Lx.Length + Ly.Length + Sides.Length + Slot.Length
         + 4L * (Gx.Length + Gy.Length) + 2L * Dist.Length
         + NibbleFlowField.Length + LocalCosts.Length + LocalDirections.Length;
     internal ReadOnlySpan<byte> LocalCostSpan => K == 0
@@ -51,16 +51,6 @@ internal sealed class L1ClusterTable
         int capacityK = ReserveUpdateCapacity ? Math.Min(MaxK, (K + 7) & ~7) : K;
         int d = capacityK * capacityK;
         if (Dist.Length < K * K) Dist = GC.AllocateUninitializedArray<ushort>(d);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool IsReachable(int entIdx, int localCell, int area)
-    {
-        if ((uint)localCell >= (uint)area || (uint)entIdx >= (uint)K) return false;
-        if (IsOpenUniform) return true;
-        int idx = entIdx * area + localCell;
-        byte val = (byte)((NibbleFlowField[idx >> 1] >> ((idx & 1) << 2)) & 0x0F);
-        return val != 0;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

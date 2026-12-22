@@ -73,13 +73,20 @@ public sealed partial class HpaStar2Level
         {
             BuildL2LocalGraph(previous, oldTables, x0, y0, x1, y1, oldGraph);
             CollectRemappedRepairTargets(sc, previous, graph, oldGraph, changedLocalMask, numLocal);
+            Span<byte> nodeChanged = stackalloc byte[sc.TotalL1Nodes];
+            nodeChanged.Clear();
+            for (int loc = 0; loc < numLocal; loc++)
+                if ((changedLocalMask & (1 << loc)) != 0)
+                    nodeChanged[sc.L1Offsets[loc]..sc.L1Offsets[loc + 1]].Fill(1);
             for (int u = 0; u < sc.TotalL1Nodes; u++)
             {
                 int oldU = graph.NewToOld[u];
                 if (oldU < 0) continue;
-                int start = graph.FlatBase[u];
-                var t = graph.Tables[u];
-                if (!ReferenceEquals(t, oldGraph.Tables[oldU]))
+                bool uChanged = nodeChanged[u] != 0;
+                if (uChanged)
+                {
+                    int start = graph.FlatBase[u];
+                    var t = graph.Tables[u];
                     for (int j = 0; j < t.K; j++)
                     {
                         int v = start + j;
@@ -90,10 +97,11 @@ public sealed partial class HpaStar2Level
                         if (weight != ushort.MaxValue && weight < RepairEdgeCost(oldGraph, oldU, oldV))
                             graph.Decreased.Add((u, v, weight));
                     }
+                }
                 for (int side = 0; side < 4; side++)
                 {
                     int v = graph.Partners[u * 4 + side];
-                    if (v < 0) continue;
+                    if (v < 0 || (!uChanged && nodeChanged[v] == 0)) continue;
                     int oldV = graph.NewToOld[v];
                     if (oldV < 0) continue;
                     int weight = graph.PartnerCosts[u * 4 + side];
@@ -154,10 +162,6 @@ public sealed partial class HpaStar2Level
             if (graph.Partners[u * 4 + s] == v) return graph.PartnerCosts[u * 4 + s];
         return int.MaxValue;
     }
-
-    private bool TryRepairL2Row(L2SuperClusterTable sc, L2BuildGraph graph, int row,
-        L2RowBuffers buffer, int outputOffset) =>
-        TryRepairL2RowCore(sc, graph, row, buffer, outputOffset, -1, out _);
 
     private bool TryRepairL2RowCore(L2SuperClusterTable sc, L2BuildGraph graph, int row,
         L2RowBuffers buffer, int outputOffset, int inputOffset, out bool unchanged)

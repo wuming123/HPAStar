@@ -401,13 +401,11 @@ internal static class Opt124Report
                 double auxBuildMs = Stopwatch.GetElapsedTime(ta0).TotalMilliseconds;
                 long auxAllocBytes = GC.GetAllocatedBytesForCurrentThread() - auxAllocStart;
                 long denseBytes = 0;
-                long internalBytes = 0;
                 long boundaryBytes = 0;
                 foreach (var block in auxGraph.Blocks)
                 {
                     denseBytes += 2L * block.Internal.DenseInternal.Length + 4L * block.Internal.DenseInternalWide.Length;
-                    internalBytes += 4L * (block.Internal.Offset.Length + block.Internal.Weight.Length + block.Internal.PackedInternal.Length) + 2L * block.Internal.Target.Length;
-                    boundaryBytes += 4L * (block.Boundary.Offset.Length + block.Boundary.Weight.Length + block.Boundary.PackedInternal.Length + block.SingleBoundary.Length) + 2L * block.Boundary.Target.Length;
+                    boundaryBytes += 4L * (block.Boundary.Offset.Length + block.Boundary.Weight.Length + block.SingleBoundary.Length) + 2L * block.Boundary.Target.Length;
                 }
                 Console.WriteLine(JsonSerializer.Serialize(new
                 {
@@ -419,9 +417,8 @@ internal static class Opt124Report
                     auxBuildMs = Math.Round(auxBuildMs, 1),
                     auxAllocMiB = Math.Round(auxAllocBytes / 1048576.0, 2),
                     denseMiB = Math.Round(denseBytes / 1048576.0, 2),
-                    internalMiB = Math.Round(internalBytes / 1048576.0, 2),
                     boundaryMiB = Math.Round(boundaryBytes / 1048576.0, 2),
-                    auxStructMiB = Math.Round((denseBytes + internalBytes + boundaryBytes + 2L * auxGraph.NodeGroup.Length) / 1048576.0, 2)
+                    auxStructMiB = Math.Round((denseBytes + boundaryBytes + 2L * auxGraph.NodeGroup.Length) / 1048576.0, 2)
                 }));
 
                 foreach (var (name, map, queries) in querySuites)
