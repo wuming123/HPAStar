@@ -360,8 +360,9 @@ public sealed class PathQueryPool : IAsyncDisposable
                 bestLeast = w;
             }
         }
-        // Prefer the already-warmed worker unless another worker is idle and this one is heavily backed up.
-        if (bestExisting >= 0 && (bestExistingLoad < 16 || bestIdle < 0))
+        // Always route to the already-assigned worker; idle workers help via work-stealing
+        // without hijacking another active goal's slot during burst submission.
+        if (bestExisting >= 0)
             return bestExisting;
 
         // 2. Claim an idle (or least-loaded) worker for this new goal.
@@ -425,11 +426,12 @@ public sealed class PathQueryPool : IAsyncDisposable
         return new ValueTask(_workers);
     }
 
-    private bool TryDequeueWork(int workerId, bool shuttingDown, out RequestNode? node)
+    private bool TryDequeueWork(int workerId, bool shuttingDown, out RequestNode? node, out bool stolen)
     {
         if (_queues[workerId].TryDequeue(out node))
         {
             Interlocked.Decrement(ref _queueCounts[workerId]);
+            stolen = false;
             return true;
         }
         if (_workerCount > 1)
@@ -445,12 +447,14 @@ public sealed class PathQueryPool : IAsyncDisposable
                     if (_queues[other].TryDequeue(out node))
                     {
                         Interlocked.Decrement(ref _queueCounts[other]);
+                        stolen = true;
                         return true;
                     }
                 }
             }
         }
         node = null;
+        stolen = false;
         return false;
     }
 
@@ -477,6 +481,7 @@ public sealed class PathQueryPool : IAsyncDisposable
         {
             bool shuttingDown = Volatile.Read(ref _workersShutdown) != 0;
             RequestNode? request = null;
+            bool stolen = false;
 
             if (localBuffer != null)
             {
@@ -505,12 +510,12 @@ public sealed class PathQueryPool : IAsyncDisposable
                 }
             }
 
-            if (request is null && !TryDequeueWork(workerId, shuttingDown, out request))
+            if (request is null && !TryDequeueWork(workerId, shuttingDown, out request, out stolen))
             {
                 if (shuttingDown)
                 {
                     // Final drain check after shutdown fence.
-                    if (!TryDequeueWork(workerId, shuttingDown: true, out request))
+                    if (!TryDequeueWork(workerId, shuttingDown: true, out request, out stolen))
                         break;
                 }
                 else
@@ -539,7 +544,7 @@ public sealed class PathQueryPool : IAsyncDisposable
                 if (request!.IsCompleted) continue;
                 int goalCell = request.Gy * mapW + request.Gx;
                 lastGoalCell = goalCell;
-                Volatile.Write(ref _workerGoal[workerId], goalCell);
+                if (!stolen) Volatile.Write(ref _workerGoal[workerId], goalCell);
                 bool found;
                 _mapGate.EnterRead(gateSlot);
                 try

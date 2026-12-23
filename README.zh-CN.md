@@ -100,16 +100,16 @@
 | 随机障碍 20% | 2048×2048 | **999.3 ms** | 994.8 ms | 374.70 MB |
 | 空地图 | 2048×2048 | **1,015.1 ms** | 1,013.7 ms | 369.29 MB |
 
-### 4. `PathQueryPool` 多线程并发吞吐 — 2048×2048 随机混合权重 `1..31`，随机乱序到达
+### 4. `PathQueryPool` 多线程并发吞吐 — 2048×2048 随机混合权重 `1..31`，随机乱序到达（7 轮中位数）
 
 | 并发场景 | 调度与结果模式 | 总耗时 | 吞吐 | 加速比 | 每查询分配* |
 |---|---|---:|---:|---:|---:|
-| 4 Worker · 4 目标群组 · 128 条 | 轮询 + `FindPathAsync` | 66.2 ms | 1,933 q/s | 1.00× | 6,355 B |
-| 4 Worker · 4 目标群组 · 128 条 | **目标路由 + `FindPathPooledAsync`** | **29.7 ms** | **4,316 q/s** | **2.23×** | **956 B** |
-| 4 Worker · 8 目标交错 · 192 条 | 轮询 + `FindPathAsync` | 126.7 ms | 1,515 q/s | 1.00× | 7,330 B |
-| 4 Worker · 8 目标交错 · 192 条 | **目标路由 + `FindPathPooledAsync`** | **85.9 ms** | **2,235 q/s** | **1.48×** | **735 B** |
-| 8 Worker · 8 目标群组 · 256 条 | 轮询 + `FindPathAsync` | 93.8 ms | 2,730 q/s | 1.00× | 7,331 B |
-| 8 Worker · 8 目标群组 · 256 条 | **目标路由 + `FindPathPooledAsync`** | **39.1 ms** | **6,548 q/s** | **2.40×** | **1,087 B** |
+| 4 Worker · 4 目标群组 · 128 条 | 轮询 + `FindPathAsync` | 121.6 ms | 1,052 q/s | 1.00× | 5,776 B |
+| 4 Worker · 4 目标群组 · 128 条 | **目标路由 + `FindPathPooledAsync`** | **32.6 ms** | **3,928 q/s** | **3.73×** | **230 B** |
+| 4 Worker · 8 目标交错 · 192 条 | 轮询 + `FindPathAsync` | 117.3 ms | 1,636 q/s | 1.00× | 6,903 B |
+| 4 Worker · 8 目标交错 · 192 条 | **目标路由 + `FindPathPooledAsync`** | **80.1 ms** | **2,397 q/s** | **1.47×** | **195 B** |
+| 8 Worker · 8 目标群组 · 256 条 | 轮询 + `FindPathAsync` | 86.4 ms | 2,962 q/s | 1.00× | 6,564 B |
+| 8 Worker · 8 目标群组 · 256 条 | **目标路由 + `FindPathPooledAsync`** | **39.4 ms** | **6,505 q/s** | **2.20×** | **202 B** |
 
 <sub>*含测试脚本中 `Task[]` 包装开销；`FindPathPooledAsync` 内部复用 `IValueTaskSource` 节点并从 `ArrayPool&lt;int&gt;.Shared` 租借路径缓冲。</sub>
 

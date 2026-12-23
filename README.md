@@ -100,16 +100,16 @@ Measured with **BenchmarkDotNet v0.16** on:
 | Random 20% Obs | 2048×2048 | **999.3 ms** | 994.8 ms | 374.70 MB |
 | Empty | 2048×2048 | **1,015.1 ms** | 1,013.7 ms | 369.29 MB |
 
-### 4. Concurrent `PathQueryPool` Throughput — 2048×2048 Random Mixed `1..31`, Shuffled Arrival
+### 4. Concurrent `PathQueryPool` Throughput — 2048×2048 Random Mixed `1..31`, Shuffled Arrival (Median of 7)
 
 | Workload | Mode | Wall Time | Throughput | Speedup | Alloc / Query* |
 |---|---|---:|---:|---:|---:|
-| 4 Workers · 4 Squad Goals · 128 queries | Round-Robin + `FindPathAsync` | 66.2 ms | 1,933 q/s | 1.00× | 6,355 B |
-| 4 Workers · 4 Squad Goals · 128 queries | **Goal Routing + `FindPathPooledAsync`** | **29.7 ms** | **4,316 q/s** | **2.23×** | **956 B** |
-| 4 Workers · 8 Interleaved Goals · 192 queries | Round-Robin + `FindPathAsync` | 126.7 ms | 1,515 q/s | 1.00× | 7,330 B |
-| 4 Workers · 8 Interleaved Goals · 192 queries | **Goal Routing + `FindPathPooledAsync`** | **85.9 ms** | **2,235 q/s** | **1.48×** | **735 B** |
-| 8 Workers · 8 Squad Goals · 256 queries | Round-Robin + `FindPathAsync` | 93.8 ms | 2,730 q/s | 1.00× | 7,331 B |
-| 8 Workers · 8 Squad Goals · 256 queries | **Goal Routing + `FindPathPooledAsync`** | **39.1 ms** | **6,548 q/s** | **2.40×** | **1,087 B** |
+| 4 Workers · 4 Squad Goals · 128 queries | Round-Robin + `FindPathAsync` | 121.6 ms | 1,052 q/s | 1.00× | 5,776 B |
+| 4 Workers · 4 Squad Goals · 128 queries | **Goal Routing + `FindPathPooledAsync`** | **32.6 ms** | **3,928 q/s** | **3.73×** | **230 B** |
+| 4 Workers · 8 Interleaved Goals · 192 queries | Round-Robin + `FindPathAsync` | 117.3 ms | 1,636 q/s | 1.00× | 6,903 B |
+| 4 Workers · 8 Interleaved Goals · 192 queries | **Goal Routing + `FindPathPooledAsync`** | **80.1 ms** | **2,397 q/s** | **1.47×** | **195 B** |
+| 8 Workers · 8 Squad Goals · 256 queries | Round-Robin + `FindPathAsync` | 86.4 ms | 2,962 q/s | 1.00× | 6,564 B |
+| 8 Workers · 8 Squad Goals · 256 queries | **Goal Routing + `FindPathPooledAsync`** | **39.4 ms** | **6,505 q/s** | **2.20×** | **202 B** |
 
 <sub>*Includes `Task[]` wrapper overhead in the harness; `FindPathPooledAsync` rents path buffers from `ArrayPool&lt;int&gt;.Shared` and reuses pooled `IValueTaskSource` nodes.</sub>
 
