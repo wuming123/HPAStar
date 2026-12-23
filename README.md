@@ -5,7 +5,7 @@
 High-performance **2-level Hierarchical Pathfinding A\*** engine in pure C# for large 2D rectangular weighted grids up to **2048×2048** with cell costs **0..31**, built with **zero external dependencies**, **AVX2 SIMD acceleration**, **0 B steady-state query allocation**, **local incremental updates**, and an **async multi-threaded query pool**.
 
 - **Zero dependencies & NativeAOT-ready**: pure .NET with `IsAotCompatible=true`
-- **25× – 354× faster than optimized Flat A\*** on 2048×2048 maps, with **0.18% – 0.67% average cost excess** on mixed weights
+- **25× – 316× faster than optimized Flat A\*** on 2048×2048 maps, with **0.18% – 0.64% average cost excess** on mixed weights
 - **0 B / query** steady-state heap allocation on synchronous queries via `QueryContext2Level`
 - **Local incremental updates**: repairs only affected L1 clusters, L2 rows, and connectivity components, remaining byte-for-byte consistent with full `Build()`
 - **High-throughput async `PathQueryPool`**: dynamic goal-based routing, work stealing, striped lock-free-read gate, and `ArrayPool`-backed `FindPathPooledAsync`
@@ -25,7 +25,7 @@ High-performance **2-level Hierarchical Pathfinding A\*** engine in pure C# for 
 ### Constraints
 - **Grid dimensions**: Arbitrary rectangular grids with `width` and `height` independently in **`1..2048`**, including non-square and non-aligned shapes such as `32×128`, `255×1024`, `513×1023`, and `32×2048`; multiples of `32` are recommended for full edge-cluster flow-row reuse.
 - **Cell weights**: `byte` values in **`0..31`**, where `0` is an impassable obstacle and `1..31` is a positive traversal cost.
-- **Movement model**: 4-directional orthogonal grid movement with L-shaped smoothing on unit-cost segments.
+- **Movement model**: 4-directional orthogonal grid movement with cost-preserving L-shaped smoothing across uniform and dual-terrain segments backed by adjacent-difference bitsets.
 
 ### Comparison with Common Pathfinding Algorithms
 
@@ -44,8 +44,9 @@ High-performance **2-level Hierarchical Pathfinding A\*** engine in pure C# for 
 
 - **Weighted 4-Way 2D Grids**: `0` = impassable obstacle, `1..31` = traversal cost; automatically adapts between unit-cost BFS, uniform-cost scaling, and weighted Dial bucket queues.
 - **2-Level Hierarchy**: `32×32` L1 clusters aggregated into `128×128` L2 superclusters.
-  - **L1**: Compact 4-bit nibble flow fields, open-uniform fast paths, 32-bit `slotMask` O(1) empty-bucket skipping in Dial queues, and expanded unaffected flow-row reuse covering unaffected neighbor clusters and small border-touching edits when entrance coordinates stay unchanged.
+  - **L1**: Compact 4-bit nibble flow fields, open-uniform fast paths, same-L1 out-of-cluster detour checks with exact lower-bound pruning, 32-bit `slotMask` O(1) empty-bucket skipping in Dial queues, and expanded unaffected flow-row reuse covering unaffected neighbor clusters and small border-touching edits when entrance coordinates stay unchanged.
   - **L2**: Packed 32-bit CSR adjacency, compact `ushort` distance tables with lock-free parallel column writebacks and deferred `int` promotion beyond `65535`, AVX2 SIMD relaxation with gather-free contiguous full-row paths, multi-cluster remapped incremental Dijkstra row repair (up to 5 changed L1 clusters) with blocked-transpose prefetching, and tiled single-pass in-place CSR patching limited to actually-changed rows.
+- **Adjacent-Difference Bitsets & Multi-Terrain L-Smoothing**: 1-bit/cell `_rowDiff / _colDiff` bitsets maintained in O(1) per cell edit (never rebuilt when `MinimumCost` changes), unlocking O(1) exact `DirectLOrder` on arbitrary minimum-cost plains and cost-preserving L-smoothing across uniform and dual-terrain bends with prefix-cost guards.
 - **Admissible Quotient Lower-Bound Heuristic**: Automatically activates on wide mixed-weight terrains where Manhattan × `minCost` underestimates heavily—cutting 2048×2048 mixed-weight queries by **2.5× – 3×** without ALT landmarks. Uses 16-lane AVX2 `ushort` narrow transitive closure (`ClosePresent`) with exact wide overflow fallback and 3-way dirty invalidation flags (separating internal, boundary, and entrance changes), retaining 128 groups per supercluster (`LowerBoundGroupShift = 2`).
 - **Compressed Global Connectivity**: `LocalGroup`-level Union-Find with bitmask border summaries and dirty-only writeback proves unreachability in O(1) without searching.
 - **Pluggable Parallelism & Async Pool**:
@@ -65,18 +66,18 @@ Measured with **BenchmarkDotNet v0.16** on:
 
 | Map | Weights | Route | Flat A* Mean | **HPA\* Mean** | Speedup | CostAvg% | CostMax% | Allocated |
 |---|---|---|---:|---:|---:|---:|---:|---:|
-| Random 20% Obs | Uniform `31` | Random Long | 164,009.8 µs | **218.7 µs** | **750×** | 1.400% | 3.186% | **0 B** |
-| Random 20% Obs | Uniform `1` | Random Long | 7,929.1 µs | **261.9 µs** | **30.3×** | 1.220% | 2.859% | **0 B** |
-| Random 20% Obs | Mixed `1..31` | Short 128 | 2,740.3 µs | **110.6 µs** | **24.8×** | 0.623% | 3.370% | **0 B** |
-| Random 20% Obs | Mixed `1..31` | Medium 512 | 23,564.5 µs | **355.4 µs** | **66.3×** | 0.632% | 1.615% | **0 B** |
-| Random 20% Obs | Mixed `1..31` | Same Goal, Warm | 191,372.0 µs | **541.2 µs** | **354×** | 0.670% | 1.637% | **0 B** |
-| Maze | Mixed `1..31` | Random Long | 107,793.4 µs | **1,283.9 µs** | **84.0×** | 0.180% | 0.771% | **0 B** |
-| Random 20% Obs | Mixed `1..31` | Random Long | 185,433.5 µs | **2,280.0 µs** | **81.3×** | 0.503% | 1.227% | **0 B** |
-| Empty | Mixed `1..31` | Random Long | 231,778.9 µs | **2,748.1 µs** | **84.3×** | 0.524% | 1.044% | **0 B** |
+| Random 20% Obs | Uniform `31` | Random Long | 168,298.5 µs | **264.1 µs** | **637×** | 1.166% | 2.859% | **0 B** |
+| Random 20% Obs | Uniform `1` | Random Long | 7,845.0 µs | **256.8 µs** | **30.5×** | 1.220% | 2.859% | **0 B** |
+| Random 20% Obs | Mixed `1..31` | Short 128 | 2,974.1 µs | **120.3 µs** | **24.7×** | 0.573% | 3.370% | **0 B** |
+| Random 20% Obs | Mixed `1..31` | Medium 512 | 24,779.0 µs | **373.9 µs** | **66.3×** | 0.611% | 1.615% | **0 B** |
+| Random 20% Obs | Mixed `1..31` | Same Goal, Warm | 192,658.6 µs | **608.9 µs** | **316×** | 0.637% | 1.615% | **0 B** |
+| Maze | Mixed `1..31` | Random Long | 108,965.5 µs | **1,303.1 µs** | **83.6×** | 0.180% | 0.771% | **0 B** |
+| Random 20% Obs | Mixed `1..31` | Random Long | 197,753.2 µs | **2,360.7 µs** | **83.8×** | 0.466% | 1.227% | **0 B** |
+| Empty | Mixed `1..31` | Random Long | 248,323.6 µs | **3,040.0 µs** | **81.7×** | 0.499% | 1.017% | **0 B** |
 
 > **About the Flat A\* baseline**: `FlatAStarEngine` is **not** a naive textbook implementation—it is a highly optimized, **0 B/query** flat-array A\* using preallocated primitive buffers, generation-stamped O(1) resets, and a bit-packed 64-bit binary heap without `Dictionary`, `HashSet`, or boxing.
 >
-> **Note on the Uniform `31` row**: `FlatAStarEngine` uses unscaled Manhattan distance rather than `minCost`-scaled Manhattan, so its `Uniform 31` time reflects unscaled A\*. Against a `minCost`-scaled Flat A\* comparable to the `Uniform 1` row at ~7.9 ms, HPA\*'s effective speedup on `Uniform 31` is roughly **~36×**.
+> **Note on the Uniform `31` row**: `FlatAStarEngine` uses unscaled Manhattan distance rather than `minCost`-scaled Manhattan, so its `Uniform 31` time reflects unscaled A\*. Against a `minCost`-scaled Flat A\* comparable to the `Uniform 1` row at ~7.85 ms, HPA\*'s effective speedup on `Uniform 31` is roughly **~30×**.
 >
 > `CostAvg%` and `CostMax%` measure percentage path-cost excess compared to the exact cost-optimal Flat A\* path, with `32/32` reachability agreement across all cases.
 
@@ -84,20 +85,20 @@ Measured with **BenchmarkDotNet v0.16** on:
 
 | Map | Operation | Mean | Single P50 | Single P95 | Allocated |
 |---|---|---:|---:|---:|---:|
-| Random 20% Obs | 1×1 cell cost edit / restore | **435.2 µs** | 432.4 µs | 1,675.5 µs | 4.87 KB |
-| Empty | 1×1 cell cost edit / restore | **522.5 µs** | 557.0 µs | 2,140.4 µs | 6.48 KB |
-| Random 20% Obs | 8×8 region cost edit / restore | **1,072.2 µs** | 1,135.4 µs | 1,914.1 µs | 9.25 KB |
-| Maze | 32×32 cluster block / restore | **956.4 µs** | 1,658.7 µs | 2,855.0 µs | 39.47 KB |
-| Random 20% Obs | 32×32 cluster block / restore | **2,501.7 µs** | 2,473.9 µs | 4,053.4 µs | 47.43 KB |
+| Random 20% Obs | 1×1 cell cost edit / restore | **384.6 µs** | 333.5 µs | 933.0 µs | 4.27 KB |
+| Empty | 1×1 cell cost edit / restore | **452.1 µs** | 701.5 µs | 2,013.5 µs | 6.40 KB |
+| Random 20% Obs | 8×8 region cost edit / restore | **1,036.2 µs** | 1,050.5 µs | 1,757.7 µs | 9.16 KB |
+| Maze | 32×32 cluster block / restore | **890.5 µs** | 1,035.0 µs | 1,861.8 µs | 42.97 KB |
+| Random 20% Obs | 32×32 cluster block / restore | **2,270.7 µs** | 2,391.5 µs | 4,059.4 µs | 51.45 KB |
 
 ### 3. Full Map Build — `BuildBenchmark`, Mixed `1..31`, `spacing = 2`
 
 | Map | Size | Mean | Median | Allocated |
 |---|---|---:|---:|---:|
-| Random 20% Obs | 1024×1024 | **234.6 ms** | 234.4 ms | 91.26 MB |
-| Maze | 2048×2048 | **272.7 ms** | 270.0 ms | 186.55 MB |
-| Random 20% Obs | 2048×2048 | **1,007.8 ms** | 1,004.7 ms | 375.32 MB |
-| Empty | 2048×2048 | **1,001.9 ms** | 999.4 ms | 370.96 MB |
+| Random 20% Obs | 1024×1024 | **241.4 ms** | 241.5 ms | 90.48 MB |
+| Maze | 2048×2048 | **262.4 ms** | 261.3 ms | 186.81 MB |
+| Random 20% Obs | 2048×2048 | **999.3 ms** | 994.8 ms | 374.70 MB |
+| Empty | 2048×2048 | **1,015.1 ms** | 1,013.7 ms | 369.29 MB |
 
 ### 4. Concurrent `PathQueryPool` Throughput — 2048×2048 Random Mixed `1..31`, Shuffled Arrival
 
@@ -226,7 +227,6 @@ var engine = new HpaStar2Level(
 |---|---|---|
 | `entranceSpacing` | `0` or `2` | Larger spacing like `4` or `8` cuts memory and build/update time by 2×–4× at a small cost to optimality. |
 | `QueryContext2Level.HeuristicWeightPercent` | `105` | `100` is strictly admissible; `105–115` trades a tiny optimality margin for faster mixed-weight searches. |
-| `EntranceCoverOptions.SparseL2` | Disabled (`new EntranceCoverOptions()`) | Opt-in L2 boundary entrance thinning that reduces L2 memory and build/update cost at a small optimality trade-off. |
 | `HpaStar2Level.EnableLowerBoundHeuristic` | `true` | Disable on edit-heavy near-uniform maps to skip lower-bound maintenance. |
 | `PathStorageOptions.L2SpareBudgetBytes` | `64 MiB` | Caps pooled spare L2 tables retained for zero-GC table swaps during updates; call `TrimTableStorage()` to free spares. |
 | `PathQueryPoolOptions.EnableGoalAffinity` | `true` | Enables goal-based routing so queries sharing a goal reuse warmed worker caches with idle work-stealing; set `false` for purely random unique goals or strict FIFO order. |
@@ -250,7 +250,6 @@ dotnet run --project HPAStar.Tests -c Release --no-build -- storagetest
 dotnet run --project HPAStar.Tests -c Release --no-build -- asyncpooltest
 dotnet run --project HPAStar.Tests -c Release --no-build -- covertest
 dotnet run --project HPAStar.Tests -c Release --no-build -- localopttest
-dotnet run --project HPAStar.Tests -c Release --no-build -- opt124test
 dotnet run --project HPAStar.Tests -c Release --no-build -- regression
 dotnet run --project HPAStar.Tests -c Release --no-build -- flowxref
 

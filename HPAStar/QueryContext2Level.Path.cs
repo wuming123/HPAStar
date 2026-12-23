@@ -37,6 +37,7 @@ public sealed partial class QueryContext2Level
             {
                 _turnSegSteps++;
             }
+            _turnCumCost += _walk[cell];
             _turnLastCell = cell;
         }
 
@@ -48,12 +49,15 @@ public sealed partial class QueryContext2Level
     {
         if (_turnCount >= _turnBuf.Length)
         {
-            Array.Resize(ref _turnBuf, Math.Max(4096, _turnBuf.Length * 2));
-            Array.Resize(ref _turnSeg, Math.Max(4096, _turnSeg.Length * 2));
+            int newLen = Math.Max(4096, _turnBuf.Length * 2);
+            Array.Resize(ref _turnBuf, newLen);
+            Array.Resize(ref _turnSeg, newLen);
+            Array.Resize(ref _turnCost, newLen);
         }
         if (_turnCount > 0) _turnSeg[_turnCount - 1] = _turnSegSteps;
         _turnBuf[_turnCount] = cell;
         _turnSeg[_turnCount] = 0;
+        _turnCost[_turnCount] = _turnCumCost;
         _turnCount++;
     }
 
@@ -63,6 +67,7 @@ public sealed partial class QueryContext2Level
         _turnHasDelta = false;
         _turnSegSteps = 0;
         _turnLastDelta = 0;
+        _turnCumCost = 0;
         if (KeepRawForTest) _rawPathLen = 0;
     }
 

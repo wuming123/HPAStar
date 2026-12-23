@@ -63,14 +63,16 @@ public sealed partial class QueryContext2Level
     private int[] _rawPathBuffer = Array.Empty<int>();
     private int _rawPathLen;
 
-    // 逐格记录转折点。_turnSeg[k] 是从第 k 个转折点到下一个的步数。
+    // 逐格记录转折点。_turnSeg[k] 是从第 k 个转折点到下一个的步数，_turnCost[k] 是起点到该转折点的累计代价。
     private int[] _turnBuf = Array.Empty<int>();
     private int[] _turnSeg = Array.Empty<int>();
+    private int[] _turnCost = Array.Empty<int>();
     private int _turnCount;
     private int _turnLastCell;
     private int _turnLastDelta;
     private bool _turnHasDelta;
     private int _turnSegSteps;
+    private int _turnCumCost;
 
     /// <summary>回归时记录原始路径，用于逐格校验拼接和平滑。</summary>
     internal static bool KeepRawForTest;
@@ -136,6 +138,7 @@ public sealed partial class QueryContext2Level
         {
             _turnBuf = new int[4096];
             _turnSeg = new int[4096];
+            _turnCost = new int[4096];
         }
     }
 
@@ -209,11 +212,11 @@ public sealed partial class QueryContext2Level
         {
             FinishTurns();
             int rawLen = TotalRawLen();
-            if (SmoothPaths && _h.HasUnitCostCells && rawLen > 3)
+            if (SmoothPaths && rawLen > 3)
             {
                 bool perf = PerfTicks;
                 long ts = perf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                PathSmoother.SmoothTurns(_h, W, _turnBuf.AsSpan(0, _turnCount), _turnSeg.AsSpan(0, _turnCount), rawLen, result);
+                PathSmoother.SmoothTurns(_h, W, _turnBuf.AsSpan(0, _turnCount), _turnSeg.AsSpan(0, _turnCount), _turnCost.AsSpan(0, _turnCount), rawLen, result);
                 if (perf) TicksSmooth += System.Diagnostics.Stopwatch.GetTimestamp() - ts;
             }
             else
@@ -252,6 +255,8 @@ public sealed partial class QueryContext2Level
             bool sHasEnt = false, gHasEnt = false;
             int minViaCost = int.MaxValue;
             int bestViaEnt = -1;
+            int minStartExit = int.MaxValue;
+            int minGoalExit = int.MaxValue;
             byte walkS = _walk[s];
 
             if (k1 > 0)
@@ -274,7 +279,10 @@ public sealed partial class QueryContext2Level
                     }
                     else if (sOk)
                     {
-                        int viaCost = (dS - walkS + entDist[e * k1 + e]) + dG;
+                        int costSE = dS - walkS + entDist[e * k1 + e];
+                        if (costSE < minStartExit) minStartExit = costSE;
+                        if (dG < minGoalExit) minGoalExit = dG;
+                        int viaCost = costSE + dG;
                         if (viaCost < minViaCost)
                         {
                             minViaCost = viaCost;
@@ -287,8 +295,29 @@ public sealed partial class QueryContext2Level
             if (canReachInside)
             {
                 int hSG = Heuristic(sx, sy, gx, gy);
-                // 经入口的代价达到曼哈顿下界时，可直接拼接两段流场。
-                if (bestViaEnt >= 0 && minViaCost == hSG)
+                int minGlobalCost = hSG * _h.MinimumCost;
+                int outLowerBound = (sHasEnt && gHasEnt)
+                    ? minStartExit + minGoalExit + 2 * _h.MinimumCost
+                    : int.MaxValue;
+
+                if (t1.IsOpenUniform)
+                {
+                    int localCost = hSG * t1.UniformCost;
+                    if (localCost > outLowerBound)
+                    {
+                        int l1N = AbstractAStarL1Bounded(c2S, sx, sy, gx, gy, localCost);
+                        if (l1N > 0)
+                        {
+                            StitchL1Path(l1N, sx, sy, gx, gy);
+                            return PathResult.Found;
+                        }
+                    }
+                    PushDirectL(s, sx, sy, gx, gy);
+                    return PathResult.Found;
+                }
+
+                // 经入口的代价达到全局曼哈顿下界时，可直接拼接两段流场。
+                if (bestViaEnt >= 0 && minViaCost == minGlobalCost)
                 {
                     int ex = t1.Gx[bestViaEnt], ey = t1.Gy[bestViaEnt];
                     if (Heuristic(sx, sy, ex, ey) + Heuristic(ex, ey, gx, gy) == hSG)
@@ -300,9 +329,18 @@ public sealed partial class QueryContext2Level
                     }
                 }
 
-                int n = SearchLocal(s, g, t1.X0, t1.Y0, t1.X1, t1.Y1, minViaCost);
+                int n = SearchLocal(s, g, t1.X0, t1.Y0, t1.X1, t1.Y1, minViaCost, out int localCost2);
                 if (n > 0)
                 {
+                    if (localCost2 > outLowerBound)
+                    {
+                        int l1N = AbstractAStarL1Bounded(c2S, sx, sy, gx, gy, localCost2);
+                        if (l1N > 0)
+                        {
+                            StitchL1Path(l1N, sx, sy, gx, gy);
+                            return PathResult.Found;
+                        }
+                    }
                     for (int i = 0; i < n; i++) PushPathCell(_pathB[i]);
                     return PathResult.Found;
                 }
@@ -817,7 +855,19 @@ public sealed partial class QueryContext2Level
         }
     }
 
-    private int AbstractAStarL1Bounded(int c2, int sx, int sy, int gx, int gy)
+    private void PushDirectL(int s, int sx, int sy, int gx, int gy)
+    {
+        PushPathCell(s);
+        int cur = s;
+        int stepX = gx >= sx ? 1 : -1;
+        int countX = Math.Abs(gx - sx);
+        for (int i = 0; i < countX; i++) { cur += stepX; PushPathCell(cur); }
+        int stepY = gy >= sy ? W : -W;
+        int countY = Math.Abs(gy - sy);
+        for (int i = 0; i < countY; i++) { cur += stepY; PushPathCell(cur); }
+    }
+
+    private int AbstractAStarL1Bounded(int c2, int sx, int sy, int gx, int gy, int upperBound = int.MaxValue)
     {
         var sc = _h.L2Tables[c2];
         int startC1X = sc.X0 >> 5, endC1X = (sc.X1 - 1) >> 5;
@@ -840,7 +890,7 @@ public sealed partial class QueryContext2Level
         _absSearchId1++;
         _hCount = 0;
 
-        int bestGoalG = int.MaxValue;
+        int bestGoalG = upperBound;
         _aG1[tS] = 0;
         _aGId1[tS] = _absSearchId1;
         _aCf1[tS] = -1;
@@ -973,8 +1023,9 @@ public sealed partial class QueryContext2Level
         HpPush(tG, ng, 0);
     }
 
-    private int SearchLocal(int s, int g, int x0, int y0, int x1, int y1, int upperBound)
+    private int SearchLocal(int s, int g, int x0, int y0, int x1, int y1, int upperBound, out int pathCost)
     {
+        pathCost = int.MaxValue;
         if (_walk[s] == 0 || _walk[g] == 0) return 0;
         int bw = x1 - x0, bh = y1 - y0;
         if (_localSearchId == int.MaxValue)
@@ -1001,6 +1052,7 @@ public sealed partial class QueryContext2Level
             _lClosed[u] = _localSearchId;
             if (u == lg)
             {
+                pathCost = _lG[lg];
                 int n = 0;
                 for (int p = lg; ; p = _lParent[p])
                 {

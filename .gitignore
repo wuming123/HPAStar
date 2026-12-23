@@ -3,6 +3,7 @@
 .idea/
 **/.idea/
 **/BenchmarkDotNet.Artifacts/
+**/.bdn/
 combined.txt
 **/combined.txt
 *.uid

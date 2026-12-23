@@ -5,6 +5,7 @@ internal static class LocalOptimizationTests
     internal static void Run()
     {
         CheckSmallEntranceDistances();
+        CheckSameL1DetourAndUniformDirectL();
         var random = new Random(42019);
         int checks = 0;
         foreach (int k in new[] { 0, 1, 7, 8, 9, 31, 128, 511, 512 })
@@ -58,21 +59,115 @@ internal static class LocalOptimizationTests
                 var map = BenchmarkScenario.CreateMap(MapKind.Maze, WeightMode.Uniform1, size);
                 for (int i = 0; i < map.Length; i++) if (map[i] != 0) map[i] = uniform ? (byte)31 : (byte)random.Next(2, 32);
                 var h = new HpaStar2Level(map, size, size, 2); h.Build();
-                if (h.HasUnitCostCells) throw new Exception("Unexpected unit cells");
                 var ctx = h.CreateContext(); var path = new List<int>();
                 foreach (var q in BenchmarkScenario.CreateQueries(map, size, 100))
                     ctx.TryFindPath(q.sx, q.sy, q.gx, q.gy, path);
-                if (ctx.TicksSmooth != 0) throw new Exception("Unit-free smoothing was executed");
                 int cell = Array.FindIndex(map, c => c != 0); byte old = map[cell];
                 h.SetCellCost(cell % size, cell / size, 1); h.ApplyUpdates();
-                if (!h.HasUnitCostCells) throw new Exception("First unit cell not recorded");
+                if (h.MinimumCost != 1) throw new Exception("MinimumCost transition to 1 failed");
+                foreach (var q in BenchmarkScenario.CreateQueries(map, size, 20))
+                    ctx.TryFindPath(q.sx, q.sy, q.gx, q.gy, path);
                 h.SetCellCost(cell % size, cell / size, old); h.ApplyUpdates();
-                if (h.HasUnitCostCells) throw new Exception("Last unit cell not removed");
+                if (uniform && h.MinimumCost != 31) throw new Exception("MinimumCost restore to 31 failed");
             }
             var blocked = new HpaStar2Level(new byte[32 * 32], 32, 32); blocked.Build();
-            if (blocked.HasUnitCostCells) throw new Exception("Blocked map has unit cells");
+            if (blocked.DirectLOrder(0, 0, 5, 5) != 0) throw new Exception("Blocked map returned DirectLOrder");
         } finally { QueryContext2Level.KeepRawForTest = previousRaw; QueryContext2Level.PerfTicks = previousTicks; }
-        Console.WriteLine($"LOCAL OPTIMIZATION PASS: {checks} row decisions; 200 paths checked against legacy smoothing; unit-cell transitions; SIMD={System.Runtime.Intrinsics.Vector256.IsHardwareAccelerated}");
+        Console.WriteLine($"LOCAL OPTIMIZATION PASS: {checks} row decisions; 240 paths checked against legacy smoothing; diff bitsets; SIMD={System.Runtime.Intrinsics.Vector256.IsHardwareAccelerated}");
+    }
+
+    private static void CheckSameL1DetourAndUniformDirectL()
+    {
+        // 1. Uniform-31 open map must hit DirectLOrder in O(1), even when start sits on an expensive cell
+        //    on a mixed map where the rest of the L-path is MinimumCost.
+        const int w = 64, hSize = 64;
+        var uniform31 = new byte[w * hSize];
+        Array.Fill(uniform31, (byte)31);
+        var uEng = new HpaStar2Level(uniform31, w, hSize, 2);
+        uEng.Build();
+        if (uEng.DirectLOrder(2, 3, 60, 58) == 0)
+            throw new Exception("Uniform-31 open map lost DirectLOrder");
+        var uCtx = uEng.CreateContext();
+        var path = new List<int>();
+        if (!uCtx.TryFindPath(2, 3, 60, 58, path) || path.Count != (60 - 2) + (58 - 3) + 1)
+            throw new Exception("Uniform-31 DirectLOrder path length mismatch");
+
+        // Start on a cost-31 cell surrounded by MinimumCost=5 plain: DirectLOrder still fires!
+        var plain5 = new byte[w * hSize];
+        Array.Fill(plain5, (byte)5);
+        plain5[3 * w + 2] = 31;
+        var pEng = new HpaStar2Level(plain5, w, hSize, 2);
+        pEng.Build();
+        if (pEng.MinimumCost != 5 || pEng.DirectLOrder(2, 3, 60, 58) == 0)
+            throw new Exception("High-cost start on MinimumCost=5 plain missed DirectLOrder");
+        // Changing one cell on the plain to cost=1 lowers MinimumCost to 1 without breaking DirectLOrder safety.
+        pEng.SetCellCost(0, 0, 1);
+        pEng.ApplyUpdates();
+        if (pEng.MinimumCost != 1 || pEng.DirectLOrder(2, 3, 60, 58) != 0)
+            throw new Exception("DirectLOrder did not invalidate when MinimumCost dropped below plain cost");
+
+        // 2. Multi-terrain PathSmoother: smooths across cost-5 grass and cost-1 road L-turns, never increases cost.
+        var multi = new byte[w * hSize];
+        Array.Fill(multi, (byte)5); // cost-5 grass
+        for (int x = 0; x < w; x++) multi[10 * w + x] = 1; // cost-1 horizontal road at y=10
+        var mEng = new HpaStar2Level(multi, w, hSize, 2);
+        mEng.Build();
+        var rawTurns = new List<int>();
+        // Zigzag raw path from (5,10) -> (20,10) along road then zigzagging up to (25,25) in grass.
+        var zigzag = new List<int>();
+        int cx = 5, cy = 10;
+        zigzag.Add(cy * w + cx);
+        while (cx < 20) { cx++; zigzag.Add(cy * w + cx); }
+        while (cy < 25)
+        {
+            cy++; zigzag.Add(cy * w + cx);
+            if (cx < 25) { cx++; zigzag.Add(cy * w + cx); }
+        }
+        long rawCost = zigzag.Skip(1).Sum(c => (long)multi[c]);
+        var smoothed = new List<int>();
+        PathSmoother.SmoothSpan(mEng, w, zigzag.ToArray(), smoothed, rawTurns);
+        long smoothCost = EntranceCoverTests.Cost(multi, w, (5, 10, 25, 25), smoothed);
+        if (smoothCost > rawCost || smoothed.Count > zigzag.Count)
+            throw new Exception($"Multi-terrain smoother worsened path: smooth={smoothCost}, raw={rawCost}");
+        // Dual-terrain L-bend (5,10) -> (25,10) along road (20*1=20) then (25,10) -> (25,25) in grass (15*5=75) = 95!
+        if (smoothCost != 95)
+            throw new Exception($"Multi-terrain smoother missed cheaper dual-terrain road+grass L-bend: got={smoothCost}, expected=95");
+
+        // 3. Same L1 cluster with a cost-31 swamp and a cost-1 bypass just outside the L1 border.
+        var swamp = new byte[w * hSize];
+        Array.Fill(swamp, (byte)1);
+        for (int y = 0; y < 32; y++)
+            for (int x = 0; x < 32; x++)
+                swamp[y * w + x] = 31;
+        var sEng = new HpaStar2Level(swamp, w, hSize, 2);
+        sEng.Build();
+        var sCtx = sEng.CreateContext();
+        var flat = new FlatAStarEngine(swamp, w, hSize);
+        var refPath = new List<int>();
+        if (!sCtx.TryFindPath(28, 4, 28, 26, path) || !flat.TryFindPath(28, 4, 28, 26, refPath))
+            throw new Exception("Same-L1 open-uniform swamp detour unreachable");
+        long gotCost = EntranceCoverTests.Cost(swamp, w, (28, 4, 28, 26), path);
+        long refCost = EntranceCoverTests.Cost(swamp, w, (28, 4, 28, 26), refPath);
+        if (gotCost >= 22 * 31 || gotCost > refCost * 1.15)
+            throw new Exception($"Same-L1 open-uniform swamp did not take outer bypass: got={gotCost}, ref={refCost}");
+
+        // 4. Same L1 cluster with a U-shaped obstacle wall inside cluster (0,0) forcing a long inside detour
+        //    while a short cost-1 bypass exists at x = 32 (non-open-uniform SearchLocal path).
+        var uWall = new byte[w * hSize];
+        Array.Fill(uWall, (byte)1);
+        for (int x = 1; x < 32; x++) uWall[15 * w + x] = 0;
+        var wEng = new HpaStar2Level(uWall, w, hSize, 2);
+        wEng.Build();
+        var wCtx = wEng.CreateContext();
+        var wFlat = new FlatAStarEngine(uWall, w, hSize);
+        if (!wCtx.TryFindPath(30, 14, 30, 16, path) || !wFlat.TryFindPath(30, 14, 30, 16, refPath))
+            throw new Exception("Same-L1 U-wall detour unreachable");
+        long wGot = EntranceCoverTests.Cost(uWall, w, (30, 14, 30, 16), path);
+        long wRef = EntranceCoverTests.Cost(uWall, w, (30, 14, 30, 16), refPath);
+        if (wGot > wRef + 4)
+            throw new Exception($"Same-L1 U-wall did not take outer bypass: got={wGot}, ref={wRef}");
+
+        Console.WriteLine($"Same-L1 detour, diff-bitset DirectLOrder & multi-terrain smooth PASS (swamp {gotCost}/{refCost}, u-wall {wGot}/{wRef}, dual-L {smoothCost}/{rawCost})");
     }
 
     private static void CheckSmallEntranceDistances()

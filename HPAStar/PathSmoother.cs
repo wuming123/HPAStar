@@ -50,17 +50,45 @@ internal static class PathSmoother
         Span<int> turnSpan = CollectionsMarshal.AsSpan(turns);
         ref int turnIdxRef = ref MemoryMarshal.GetReference(turnSpan);
 
-        // 预计算每个拐点的 (x << 16) | y，彻底消除内层循环中的重复整数除法/取模
+        // 预计算每个拐点的 (x << 16) | y 及从起点到该拐点的累计真实代价
         int[]? rentedCoords = null;
+        int[]? rentedCosts = null;
         Span<int> turnCoords = turnCount <= 1024
             ? stackalloc int[1024]
             : (rentedCoords = System.Buffers.ArrayPool<int>.Shared.Rent(turnCount));
+        Span<int> turnCosts = turnCount <= 1024
+            ? stackalloc int[1024]
+            : (rentedCosts = System.Buffers.ArrayPool<int>.Shared.Rent(turnCount));
         ref int coordRef = ref MemoryMarshal.GetReference(turnCoords);
-        for (int i = 0; i < turnCount; i++)
+        ref int costRef = ref MemoryMarshal.GetReference(turnCosts);
+        byte[] walk = map.Walk;
+        int cumCost = 0, rawCursor = 0;
+        if (System.Numerics.BitOperations.IsPow2(w))
         {
-            int cell = Unsafe.Add(ref rawRef, Unsafe.Add(ref turnIdxRef, i));
-            int y = Math.DivRem(cell, w, out int x);
-            Unsafe.Add(ref coordRef, i) = (x << 16) | y;
+            int shift = System.Numerics.BitOperations.TrailingZeroCount(w);
+            int mask = w - 1;
+            for (int i = 0; i < turnCount; i++)
+            {
+                int idx = Unsafe.Add(ref turnIdxRef, i);
+                while (rawCursor < idx)
+                    cumCost += walk[Unsafe.Add(ref rawRef, ++rawCursor)];
+                int cell = Unsafe.Add(ref rawRef, idx);
+                Unsafe.Add(ref coordRef, i) = ((cell & mask) << 16) | (cell >> shift);
+                Unsafe.Add(ref costRef, i) = cumCost;
+            }
+        }
+        else
+        {
+            for (int i = 0; i < turnCount; i++)
+            {
+                int idx = Unsafe.Add(ref turnIdxRef, i);
+                while (rawCursor < idx)
+                    cumCost += walk[Unsafe.Add(ref rawRef, ++rawCursor)];
+                int cell = Unsafe.Add(ref rawRef, idx);
+                int y = Math.DivRem(cell, w, out int x);
+                Unsafe.Add(ref coordRef, i) = (x << 16) | y;
+                Unsafe.Add(ref costRef, i) = cumCost;
+            }
         }
 
         CollectionsMarshal.SetCount(result, n);
@@ -74,24 +102,34 @@ internal static class PathSmoother
         {
             int coordA = Unsafe.Add(ref coordRef, t);
             int ax = coordA >> 16, ay = coordA & 0xFFFF;
+            int costA = Unsafe.Add(ref costRef, t);
             int best = t + 1;
             int bestOrder = 0;
-            int failures = map.Walk[Unsafe.Add(ref rawRef, Unsafe.Add(ref turnIdxRef, t))] == 1 ? 0 : MaxFailures;
+            int failures = 0;
+
+            map.GetRowUniformRange(ay, ax, out int minX, out int maxX);
+            map.GetColumnUniformRange(ax, ay, out int minY, out int maxY);
+            uint rowRange = (uint)(maxX - minX);
+            uint colRange = (uint)(maxY - minY);
 
             for (int u = t + 2; u < turnCount && failures < MaxFailures; u++)
             {
                 int coordB = Unsafe.Add(ref coordRef, u);
                 int bx = coordB >> 16, by = coordB & 0xFFFF;
-                int order = CanLWalk(map, ax, ay, bx, by);
-                if (order != 0)
+                bool rowOk = (uint)(bx - minX) <= rowRange;
+                bool colOk = (uint)(by - minY) <= colRange;
+                if (rowOk | colOk)
                 {
-                    best = u;
-                    bestOrder = order;
+                    int rawCost = Unsafe.Add(ref costRef, u) - costA;
+                    int order = CanLWalkBounded(map, walk, w, ax, ay, bx, by, rawCost, rowOk, colOk);
+                    if (order != 0)
+                    {
+                        best = u;
+                        bestOrder = order;
+                        continue;
+                    }
                 }
-                else
-                {
-                    failures++;
-                }
+                failures++;
             }
 
             if (bestOrder == 0)
@@ -113,16 +151,16 @@ internal static class PathSmoother
         CollectionsMarshal.SetCount(result, outLen);
         if (rentedCoords != null)
             System.Buffers.ArrayPool<int>.Shared.Return(rentedCoords);
+        if (rentedCosts != null)
+            System.Buffers.ArrayPool<int>.Shared.Return(rentedCosts);
     }
 
     /// <summary>
-    /// 融合版平滑：直接消费缝合阶段增量产出的"拐点 + 段步数"，输出与
-    /// 对完整 raw path 调用 SmoothSpan 逐点一致。
-    /// turns[k] 为拐点格；seg[k] 为 turns[k] → turns[k+1] 的步数（末段无意义，传 0）。
-    /// rawLen = 1 + Σ seg[0..n-2]，作为与旧版一致的结果缓冲上界。
+    /// 融合版平滑：直接消费缝合阶段增量产出的"拐点 + 段步数 + 前缀代价"，
+    /// 支持任意同权或双地形 L 拐弯平滑（lCost &lt;= rawCost），输出与 SmoothSpan 逐点一致。
     /// </summary>
     public static void SmoothTurns(
-        HpaStar2Level map, int w, ReadOnlySpan<int> turns, ReadOnlySpan<int> seg, int rawLen, List<int> result)
+        HpaStar2Level map, int w, ReadOnlySpan<int> turns, ReadOnlySpan<int> seg, ReadOnlySpan<int> turnCosts, int rawLen, List<int> result)
     {
         int turnCount = turns.Length;
         if (turnCount == 0)
@@ -130,12 +168,7 @@ internal static class PathSmoother
             CollectionsMarshal.SetCount(result, 0);
             return;
         }
-        int firstCandidate = 0;
-        byte[] walk = map.Walk;
-        // A smoothing candidate needs a unit-cost start and at least two turns after it.
-        while (firstCandidate + 2 < turnCount && walk[turns[firstCandidate]] != 1)
-            firstCandidate++;
-        if (firstCandidate + 2 >= turnCount || rawLen <= 3)
+        if (turnCount <= 2 || rawLen <= 3)
         {
             CollectionsMarshal.SetCount(result, rawLen);
             RebuildRaw(w, turns, seg, CollectionsMarshal.AsSpan(result));
@@ -149,11 +182,25 @@ internal static class PathSmoother
             : (rentedCoords = System.Buffers.ArrayPool<int>.Shared.Rent(turnCount));
         ref int coordRef = ref MemoryMarshal.GetReference(turnCoords);
         ref int turnRef = ref MemoryMarshal.GetReference(turns);
-        for (int i = firstCandidate; i < turnCount; i++)
+        ref int costRef = ref MemoryMarshal.GetReference(turnCosts);
+        if (System.Numerics.BitOperations.IsPow2(w))
         {
-            int cell = Unsafe.Add(ref turnRef, i);
-            int y = Math.DivRem(cell, w, out int x);
-            Unsafe.Add(ref coordRef, i) = (x << 16) | y;
+            int shift = System.Numerics.BitOperations.TrailingZeroCount(w);
+            int mask = w - 1;
+            for (int i = 0; i < turnCount; i++)
+            {
+                int cell = Unsafe.Add(ref turnRef, i);
+                Unsafe.Add(ref coordRef, i) = ((cell & mask) << 16) | (cell >> shift);
+            }
+        }
+        else
+        {
+            for (int i = 0; i < turnCount; i++)
+            {
+                int cell = Unsafe.Add(ref turnRef, i);
+                int y = Math.DivRem(cell, w, out int x);
+                Unsafe.Add(ref coordRef, i) = (x << 16) | y;
+            }
         }
 
         CollectionsMarshal.SetCount(result, rawLen);
@@ -161,38 +208,45 @@ internal static class PathSmoother
         ref int outRef = ref MemoryMarshal.GetReference(outSpan);
         outRef = turnRef;
         int outLen = 1;
-        for (int i = 1; i <= firstCandidate; i++)
-            outLen = EmitSegment(w, ref outRef, outLen, ref turnRef, seg, i);
+        byte[] walk = map.Walk;
 
-        int t = firstCandidate;
+        int t = 0;
         while (t < turnCount - 1)
         {
             int coordA = Unsafe.Add(ref coordRef, t);
             int ax = coordA >> 16, ay = coordA & 0xFFFF;
+            int costA = Unsafe.Add(ref costRef, t);
             int best = t + 1;
             int bestOrder = 0;
-            // CanLWalk includes the starting cell in every bitmap test.
-            int failures = walk[Unsafe.Add(ref turnRef, t)] == 1 ? 0 : MaxFailures;
+            int failures = 0;
+
+            map.GetRowUniformRange(ay, ax, out int minX, out int maxX);
+            map.GetColumnUniformRange(ax, ay, out int minY, out int maxY);
+            uint rowRange = (uint)(maxX - minX);
+            uint colRange = (uint)(maxY - minY);
 
             for (int u = t + 2; u < turnCount && failures < MaxFailures; u++)
             {
                 int coordB = Unsafe.Add(ref coordRef, u);
                 int bx = coordB >> 16, by = coordB & 0xFFFF;
-                int order = CanLWalk(map, ax, ay, bx, by);
-                if (order != 0)
+                bool rowOk = (uint)(bx - minX) <= rowRange;
+                bool colOk = (uint)(by - minY) <= colRange;
+                if (rowOk | colOk)
                 {
-                    best = u;
-                    bestOrder = order;
+                    int rawCost = Unsafe.Add(ref costRef, u) - costA;
+                    int order = CanLWalkBounded(map, walk, w, ax, ay, bx, by, rawCost, rowOk, colOk);
+                    if (order != 0)
+                    {
+                        best = u;
+                        bestOrder = order;
+                        continue;
+                    }
                 }
-                else
-                {
-                    failures++;
-                }
+                failures++;
             }
 
             if (bestOrder == 0)
             {
-                // 与旧版"回拷 raw 段"等价：沿该段固定步差依次输出 seg[t] 个格子
                 outLen = EmitSegment(w, ref outRef, outLen, ref turnRef, seg, t + 1);
             }
             else
@@ -259,11 +313,51 @@ internal static class PathSmoother
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int CanLWalk(HpaStar2Level map, int ax, int ay, int bx, int by)
+    private static int CanLWalkBounded(
+        HpaStar2Level map, byte[] walk, int w, int ax, int ay, int bx, int by, int maxCost, bool rowOk, bool colOk)
     {
-        if (map.IsRowClear(ay, ax, bx) && map.IsColumnClear(bx, ay, by)) return 1;
-        if (map.IsColumnClear(ax, ay, by) && map.IsRowClear(by, ax, bx)) return 2;
-        return 0;
+        if (ax == bx)
+        {
+            if (!colOk || ay == by) return 0;
+            byte destCost = walk[by * w + bx];
+            return destCost != 0 && Math.Abs(by - ay) * destCost <= maxCost ? 1 : 0;
+        }
+        if (ay == by)
+        {
+            if (!rowOk) return 0;
+            byte destCost = walk[by * w + bx];
+            return destCost != 0 && Math.Abs(bx - ax) * destCost <= maxCost ? 1 : 0;
+        }
+
+        byte endCost = walk[by * w + bx];
+        if (endCost == 0) return 0;
+        int dx = Math.Abs(bx - ax), dy = Math.Abs(by - ay);
+
+        int cost1 = int.MaxValue;
+        if (rowOk)
+        {
+            byte h1Cost = walk[ay * w + bx];
+            if (h1Cost != 0)
+            {
+                int est1 = dx * h1Cost + dy * endCost;
+                if (est1 <= maxCost && map.IsColumnUniform(bx, ay + (by > ay ? 1 : -1), by))
+                    cost1 = est1;
+            }
+        }
+
+        if (colOk)
+        {
+            byte v2Cost = walk[by * w + ax];
+            if (v2Cost != 0)
+            {
+                int est2 = dy * v2Cost + dx * endCost;
+                int limit2 = cost1 <= maxCost ? cost1 - 1 : maxCost;
+                if (est2 <= limit2 && map.IsRowUniform(by, ax + (bx > ax ? 1 : -1), bx))
+                    return 2;
+            }
+        }
+
+        return cost1 <= maxCost ? 1 : 0;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

@@ -43,7 +43,6 @@ public sealed partial class HpaStar2Level
     }
     private readonly int[] _costCounts = new int[32];
     private bool _costCountsValid;
-    internal bool HasUnitCostCells => _costCounts[1] != 0;
     internal int MinimumCost { get; private set; } = 1;
     internal int MaximumCost { get; private set; } = 1;
     internal bool IsLowerBoundUseful { get; private set; }
@@ -92,8 +91,10 @@ public sealed partial class HpaStar2Level
     private L1ClusterTable[] _updateL1Tables = Array.Empty<L1ClusterTable>();
     private readonly List<int> _dirtyL2List = new();
 
-    // 记录 Walk[cell] != 1 的位图（0=可通行且权重为1，1=障碍物或权重>1）
-    private readonly ulong[] _blockedRows, _blockedCols;
+    // 相邻差异位图：_rowDiff[y, x] = (x > 0 && Walk[y, x] != Walk[y, x - 1])，
+    // _colDiff[x, y] = (y > 0 && Walk[y, x] != Walk[y - 1, x])。
+    // 用于 O(1) 判断任意水平/竖直区间是否同权，且 MinimumCost 变化时无需全图重刷。
+    private readonly ulong[] _rowDiff, _colDiff;
     private readonly int _rowWords, _colWords;
 
     // 复用并查集与紧凑超簇边界摘要，消除全图散落表扫描与 GC 分配
@@ -230,8 +231,8 @@ public sealed partial class HpaStar2Level
 
         _rowWords = (W + 63) >> 6;
         _colWords = (H + 63) >> 6;
-        _blockedRows = new ulong[H * _rowWords];
-        _blockedCols = new ulong[W * _colWords];
+        _rowDiff = new ulong[H * _rowWords];
+        _colDiff = new ulong[W * _colWords];
 
         int initialUf = Math.Max(256, Nc2 * 4);
         _ufParent = new int[initialUf];
@@ -288,27 +289,18 @@ public sealed partial class HpaStar2Level
         Array.Clear(_dirtyL2);
         _dirtyL1List.Clear();
         _dirtyL2List.Clear();
-        Array.Clear(_blockedRows);
-        Array.Clear(_blockedCols);
         _l2ComplexMap = false;
 
-        for (int y = 0; y < H; y++)
+        for (int i = 0; i < Walk.Length; i++)
         {
-            int row = y * W;
-            for (int x = 0; x < W; x++)
-            {
-                byte cost = Walk[row + x];
-                if (cost > 31) throw new ArgumentOutOfRangeException(nameof(Walk), "Cell costs must be in 0..31.");
-                _costCounts[cost]++;
-                if (cost != 1)
-                {
-                    _l2ComplexMap = true;
-                    SetBlockedBit(x, y, true);
-                }
-            }
+            byte cost = Walk[i];
+            if (cost > 31) throw new ArgumentOutOfRangeException(nameof(Walk), "Cell costs must be in 0..31.");
+            _costCounts[cost]++;
+            if (cost != 1) _l2ComplexMap = true;
         }
         _costCountsValid = true;
         RefreshCostRange();
+        RebuildDiffBitsets();
         if (bp) t0 = Stopwatch.GetTimestamp();
 
         var l1 = new L1ClusterTable[Nc1];
@@ -483,17 +475,11 @@ public sealed partial class HpaStar2Level
                 var t1 = L1Tables[c1];
                 sc.L1Offsets[locIdx++] = totalL1;
                 totalL1 += t1.K;
-                uint topKeep = 0, rightKeep = 0, bottomKeep = 0, leftKeep = 0;
-                bool thinL2 = CoverOptions.HasL2Thinning;
-                if (thinL2 && t1.K > 0)
-                    ComputeL2KeepMasks(sc.X0, sc.Y0, sc.X1, sc.Y1, t1, out topKeep, out rightKeep, out bottomKeep, out leftKeep);
 
                 for (int e1 = 0; e1 < t1.K; e1++)
                 {
                     int gx = t1.Gx[e1], gy = t1.Gy[e1];
                     int l2Mask = L2BoundaryMask(sc, gx, gy, t1.Sides[e1]);
-                    if (thinL2 && l2Mask != 0)
-                        l2Mask = FilterL2BoundaryMask(l2Mask, t1.Lx[e1], t1.Ly[e1], topKeep, rightKeep, bottomKeep, leftKeep);
                     if (l2Mask == 0) continue;
                     if (sc.K >= L2SuperClusterTable.MaxK) continue;
 
@@ -785,16 +771,10 @@ public sealed partial class HpaStar2Level
                 if (old.L1Offsets[locIdx] != totalL1) return false;
                 int c1 = c1Y * Ncx1 + c1X;
                 var t1 = L1Tables[c1];
-                uint topKeep = 0, rightKeep = 0, bottomKeep = 0, leftKeep = 0;
-                bool thinL2 = CoverOptions.HasL2Thinning;
-                if (thinL2 && t1.K > 0)
-                    ComputeL2KeepMasks(old.X0, old.Y0, old.X1, old.Y1, t1, out topKeep, out rightKeep, out bottomKeep, out leftKeep);
                 for (int e1 = 0; e1 < t1.K; e1++)
                 {
                     int gx = t1.Gx[e1], gy = t1.Gy[e1];
                     int l2Mask = L2BoundaryMask(old, gx, gy, t1.Sides[e1]);
-                    if (thinL2 && l2Mask != 0)
-                        l2Mask = FilterL2BoundaryMask(l2Mask, t1.Lx[e1], t1.Ly[e1], topKeep, rightKeep, bottomKeep, leftKeep);
                     if (l2Mask == 0) continue;
                     if (k >= L2SuperClusterTable.MaxK) continue;
                     if (k >= old.K || old.Gx[k] != gx || old.Gy[k] != gy || old.Sides[k] != (byte)l2Mask
@@ -1528,25 +1508,103 @@ public sealed partial class HpaStar2Level
         if (_costCountsValid) { _costCounts[before]--; _costCounts[cost]++; }
         Walk[pos] = cost;
         if (cost != 1) _l2ComplexMap = true;
-        SetBlockedBit(x, y, cost != 1);
+        UpdateDiffBits(x, y);
         MarkCellDirty(x, y);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void SetBlockedBit(int x, int y, bool notUnitClear)
+    private void SetRowDiffBit(int x, int y, bool diff)
     {
         int ri = y * _rowWords + (x >> 6);
+        ulong rx = 1UL << (x & 63);
+        if (diff) _rowDiff[ri] |= rx;
+        else _rowDiff[ri] &= ~rx;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void SetColDiffBit(int x, int y, bool diff)
+    {
         int ci = x * _colWords + (y >> 6);
-        ulong rx = 1UL << (x & 63), cy = 1UL << (y & 63);
-        if (notUnitClear)
+        ulong cy = 1UL << (y & 63);
+        if (diff) _colDiff[ci] |= cy;
+        else _colDiff[ci] &= ~cy;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void UpdateDiffBits(int x, int y)
+    {
+        int pos = y * W + x;
+        byte c = Walk[pos];
+        if (x > 0) SetRowDiffBit(x, y, c != Walk[pos - 1]);
+        if (x + 1 < W) SetRowDiffBit(x + 1, y, Walk[pos + 1] != c);
+        if (y > 0) SetColDiffBit(x, y, c != Walk[pos - W]);
+        if (y + 1 < H) SetColDiffBit(x, y + 1, Walk[pos + W] != c);
+    }
+
+    private void RebuildDiffBitsets()
+    {
+        int w = W, h = H, rowWords = _rowWords, colWords = _colWords;
+        var walk = Walk;
+        var rowDiff = _rowDiff;
+        var colDiff = _colDiff;
+
+        void FillRowRange(int y0, int y1)
         {
-            _blockedRows[ri] |= rx;
-            _blockedCols[ci] |= cy;
+            for (int y = y0; y < y1; y++)
+            {
+                int cellRow = y * w, dstRow = y * rowWords;
+                for (int wi = 0; wi < rowWords; wi++)
+                {
+                    int xStart = wi << 6;
+                    int xEnd = Math.Min(w, xStart + 64);
+                    ulong bits = 0;
+                    int x0 = xStart == 0 ? 1 : xStart;
+                    for (int x = x0; x < xEnd; x++)
+                        if (walk[cellRow + x] != walk[cellRow + x - 1]) bits |= 1UL << (x - xStart);
+                    rowDiff[dstRow + wi] = bits;
+                }
+            }
+        }
+
+        void FillColRange(int x0, int x1)
+        {
+            for (int x = x0; x < x1; x++)
+            {
+                int dstCol = x * colWords;
+                for (int wi = 0; wi < colWords; wi++)
+                {
+                    int yStart = wi << 6;
+                    int yEnd = Math.Min(h, yStart + 64);
+                    ulong bits = 0;
+                    int y0 = yStart == 0 ? 1 : yStart;
+                    for (int y = y0; y < yEnd; y++)
+                        if (walk[y * w + x] != walk[(y - 1) * w + x]) bits |= 1UL << (y - yStart);
+                    colDiff[dstCol + wi] = bits;
+                }
+            }
+        }
+
+        if (w * h >= 262144 && _parallelExecutor.ConcurrencyLevel > 1)
+        {
+            int rowChunks = Math.Min(h, Math.Max(2, _parallelExecutor.ConcurrencyLevel * 2));
+            int rowStep = (h + rowChunks - 1) / rowChunks;
+            _parallelExecutor.ParallelFor(0, rowChunks, c =>
+            {
+                int y0 = c * rowStep, y1 = Math.Min(h, y0 + rowStep);
+                if (y0 < y1) FillRowRange(y0, y1);
+            });
+            int colChunks = Math.Min(w, Math.Max(2, _parallelExecutor.ConcurrencyLevel * 2));
+            int colStep = (w + colChunks - 1) / colChunks;
+            _parallelExecutor.ParallelFor(0, colChunks, c =>
+            {
+                int x0 = c * colStep, x1 = Math.Min(w, x0 + colStep);
+                if (x0 < x1) FillColRange(x0, x1);
+            });
         }
         else
         {
-            _blockedRows[ri] &= ~rx;
-            _blockedCols[ci] &= ~cy;
+            FillRowRange(0, h);
+            FillColRange(0, w);
         }
     }
 
@@ -1568,16 +1626,118 @@ public sealed partial class HpaStar2Level
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal bool IsRowClear(int y, int x0, int x1) => IsClear(_blockedRows, y * _rowWords, x0, x1);
+    internal bool IsRowUniform(int y, int x0, int x1)
+    {
+        if (x0 == x1) return true;
+        int lo = x0 < x1 ? x0 : x1;
+        int hi = x0 < x1 ? x1 : x0;
+        return IsClear(_rowDiff, y * _rowWords, lo + 1, hi);
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal bool IsColumnClear(int x, int y0, int y1) => IsClear(_blockedCols, x * _colWords, y0, y1);
+    internal bool IsColumnUniform(int x, int y0, int y1)
+    {
+        if (y0 == y1) return true;
+        int lo = y0 < y1 ? y0 : y1;
+        int hi = y0 < y1 ? y1 : y0;
+        return IsClear(_colDiff, x * _colWords, lo + 1, hi);
+    }
 
+    // 返回从 pos 出发沿左/右（或上/下）两侧的最大匀权区间 [minPos, maxPos]：
+    // 任意目标 b 满足 b == pos || IsUniform(pos + step, b) 当且仅当 b ∈ [minPos, maxPos]。
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void GetUniformRange(ulong[] bits, int offset, int limit, int pos, out int minPos, out int maxPos)
+    {
+        ref ulong baseRef = ref Unsafe.Add(ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(bits), offset);
+
+        int end = pos - 1;
+        if (end <= 0)
+        {
+            minPos = 0;
+        }
+        else
+        {
+            int wi = end >> 6;
+            ulong word = Unsafe.Add(ref baseRef, wi) & (ulong.MaxValue >> (63 - (end & 63)));
+            if (word != 0)
+            {
+                minPos = (wi << 6) + (63 - System.Numerics.BitOperations.LeadingZeroCount(word));
+            }
+            else
+            {
+                minPos = 0;
+                while (--wi >= 0)
+                {
+                    word = Unsafe.Add(ref baseRef, wi);
+                    if (word != 0)
+                    {
+                        minPos = (wi << 6) + (63 - System.Numerics.BitOperations.LeadingZeroCount(word));
+                        break;
+                    }
+                }
+            }
+        }
+
+        int start = pos + 2;
+        if (start >= limit)
+        {
+            maxPos = limit - 1;
+        }
+        else
+        {
+            int wi = start >> 6;
+            int wordCount = (limit + 63) >> 6;
+            ulong word = Unsafe.Add(ref baseRef, wi) & (ulong.MaxValue << (start & 63));
+            if (word != 0)
+            {
+                int bit = (wi << 6) + System.Numerics.BitOperations.TrailingZeroCount(word);
+                maxPos = (bit < limit ? bit : limit) - 1;
+            }
+            else
+            {
+                maxPos = limit - 1;
+                while (++wi < wordCount)
+                {
+                    word = Unsafe.Add(ref baseRef, wi);
+                    if (word != 0)
+                    {
+                        int bit = (wi << 6) + System.Numerics.BitOperations.TrailingZeroCount(word);
+                        maxPos = (bit < limit ? bit : limit) - 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void GetRowUniformRange(int y, int ax, out int minX, out int maxX) =>
+        GetUniformRange(_rowDiff, y * _rowWords, W, ax, out minX, out maxX);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void GetColumnUniformRange(int x, int ay, out int minY, out int maxY) =>
+        GetUniformRange(_colDiff, x * _colWords, H, ay, out minY, out maxY);
+
+    // 起点格权不计入路径代价；只要进入的两段都匀权且等于全局 MinimumCost，即为严格全局最优。
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal int DirectLOrder(int sx, int sy, int gx, int gy)
     {
-        if (IsRowClear(sy, sx, gx) && IsColumnClear(gx, sy, gy)) return 1;
-        if (IsColumnClear(sx, sy, gy) && IsRowClear(gy, sx, gx)) return 2;
+        int minCost = MinimumCost;
+        if (Walk[gy * W + gx] != minCost) return 0;
+        int stepX = gx > sx ? 1 : -1;
+        int stepY = gy > sy ? 1 : -1;
+
+        bool h1 = gx == sx || (Walk[sy * W + gx] == minCost && IsRowUniform(sy, sx + stepX, gx));
+        if (h1 && (gy == sy || IsColumnUniform(gx, sy + stepY, gy)))
+            return 1;
+
+        if (gx != sx && gy != sy)
+        {
+            if (Walk[gy * W + sx] == minCost &&
+                IsColumnUniform(sx, sy + stepY, gy) &&
+                IsRowUniform(gy, sx + stepX, gx))
+                return 2;
+        }
         return 0;
     }
 
@@ -1623,7 +1783,6 @@ public sealed partial class HpaStar2Level
         if (x0 >= x1 || y0 >= y1) return;
         if (cost != 1) _l2ComplexMap = true;
 
-        bool notUnit = cost != 1;
         for (int y = y0; y < y1; y++)
         {
             int row = y * W;
@@ -1635,7 +1794,7 @@ public sealed partial class HpaStar2Level
                 RecordOriginalCosts(x, y);
                 if (_costCountsValid) { _costCounts[before]--; _costCounts[cost]++; }
                 Walk[pos] = cost;
-                SetBlockedBit(x, y, notUnit);
+                UpdateDiffBits(x, y);
                 MarkCellDirty(x, y);
             }
         }
